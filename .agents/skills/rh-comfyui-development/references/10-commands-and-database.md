@@ -72,6 +72,10 @@ Agent Mesh 的 AIGC 创作代理,import 即注册,无命令面)。管理类纯 A
 `exec_list` 自动迁移);写入只在 `core/telemetry/recorder.py` 与
 `utils/database/statistics.py`,不要在别处散落 INSERT。
 
+索引:`rhcomfyuitaskrecord` 的全部索引由本插件 `exec_list` 迁移统一维护,宿主不要在自己的迁移里重复建。
+`ix_rhcomfyuitaskrecord_bot_id_pk (bot_id, id)` 承担宿主按 bot 分区行序翻页读取消费流水
+(统计多列索引无法避开 `ORDER BY id` 临时排序),**非**严格前缀冗余,禁止并入 `exec_list` 末尾的 DROP 清理清单。
+
 **统计查询**:`statistics.py` 提供按用户/全局的分页查询,供
 `消费记录` / `全员消费记录` 命令与后续报表使用;
 `RHComfyuiTaskRecord.get_provider_summaries()` 按供应商聚合(供

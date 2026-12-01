@@ -2776,7 +2776,10 @@ exec_list.extend(
         "CREATE INDEX IF NOT EXISTS ix_rhcomfyuitaskrecord_bot_backend ON rhcomfyuitaskrecord (bot_id, backend)",
         "CREATE INDEX IF NOT EXISTS ix_rhcomfyuitaskrecord_trace_id ON rhcomfyuitaskrecord (trace_id)",
         "CREATE INDEX IF NOT EXISTS ix_rhcomfyuitaskrecord_bot_trace ON rhcomfyuitaskrecord (bot_id, trace_id)",
+        # 宿主按 bot 分区行序翻页读取消费流水；统计多列索引无法避开 ORDER BY id 临时排序
+        "CREATE INDEX IF NOT EXISTS ix_rhcomfyuitaskrecord_bot_id_pk ON rhcomfyuitaskrecord (bot_id, id)",
         # 清理严格前缀冗余索引（对应多列覆盖/唯一索引已完全覆盖其查询路径）
+        # 注：ix_rhcomfyuitaskrecord_bot_id_pk 承担行序翻页扫描，非严格前缀冗余，禁止并入本清单
         "DROP INDEX IF EXISTS ix_rhwalletoperation_job_key",
         "DROP INDEX IF EXISTS ix_rhcomfyuitaskrecord_bot_id",
         "DROP INDEX IF EXISTS ix_rhcomfyuitaskrecord_user_id",
