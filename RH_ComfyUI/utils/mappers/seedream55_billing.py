@@ -5,6 +5,7 @@
   - 输出图单价(元/张,P 为单张输出图总像素):
       P ≤ 2.61M:0.13 元 = 13 积分
       2.61M < P ≤ 4.63M:0.23 元 = 23 积分
+      4.63M < P ≤ 8.30M:0.52 元 = 52 积分
 
 图层拆分场景:单次请求每个图层可能归属不同档位,按实际生成张数与
 各自像素计费;请求按 layer_max_images 预扣,成功后按 usage 实扣
@@ -23,14 +24,15 @@ from typing import Optional
 # 输入图:0.05 元/张,从首张起计
 INPUT_IMAGE_COST_POINTS: int = 5
 
-# 输出图:P ≤ 2.61M → 13 积分,2.61M < P ≤ 4.63M → 23 积分
+# 输出图:P ≤ 2.61M → 13;2.61M < P ≤ 4.63M → 23;4.63M < P → 52(顶档,官方上限 8.30M)
 OUTPUT_COST_LOW_POINTS: int = 13
 OUTPUT_COST_HIGH_POINTS: int = 23
+OUTPUT_COST_TOP_POINTS: int = 52
 OUTPUT_PIXEL_THRESHOLD_LOW: int = 2_610_000  # 2.61M(≈1536²×1.1025)
 OUTPUT_PIXEL_THRESHOLD_HIGH: int = 4_630_000  # 4.63M(≈2048²×1.1025)
 
-# 图层拆分默认最大输出图片数(官方默认 30,取值 [2, 100])
-DEFAULT_MAX_IMAGES: int = 30
+# 图层拆分默认最大输出图片数(取值 [2, 100];产品默认 5 —— 拆分按张计费,默认从紧)
+DEFAULT_MAX_IMAGES: int = 5
 MIN_MAX_IMAGES: int = 2
 MAX_MAX_IMAGES: int = 100
 
@@ -72,7 +74,9 @@ def _pixels_from_size(size: object) -> Optional[int]:
 def _points_for_pixels(pixels: int) -> int:
     if pixels <= OUTPUT_PIXEL_THRESHOLD_LOW:
         return OUTPUT_COST_LOW_POINTS
-    return OUTPUT_COST_HIGH_POINTS
+    if pixels <= OUTPUT_PIXEL_THRESHOLD_HIGH:
+        return OUTPUT_COST_HIGH_POINTS
+    return OUTPUT_COST_TOP_POINTS
 
 
 def _points_for_size_str(size: object) -> Optional[int]:
@@ -107,7 +111,7 @@ def estimate_seedream55_points(
         num_input_images: 参考图数量(len(request.images))
         size: image_size 档位("1K"/"1.5K"/"2K"/"auto")或显式 "WxH"
         layer_decomposition: 图层拆分模式
-        layer_max_images: 拆分模式最大输出图片数(含底图,默认 30)
+        layer_max_images: 拆分模式最大输出图片数(含底图,默认 5)
     """
     n_in = max(int(num_input_images or 0), 0)
     per = _tier_output_points(size)
@@ -156,6 +160,7 @@ __all__ = [
     "MIN_MAX_IMAGES",
     "OUTPUT_COST_HIGH_POINTS",
     "OUTPUT_COST_LOW_POINTS",
+    "OUTPUT_COST_TOP_POINTS",
     "OUTPUT_PIXEL_THRESHOLD_HIGH",
     "OUTPUT_PIXEL_THRESHOLD_LOW",
     "estimate_seedream55_points",

@@ -249,7 +249,7 @@ async def seedream_mapper(request, api: "SeedreamAPI") -> NodeOutput:
 
 _SEEDREAM55_TIERS = ("1K", "1.5K", "2K")
 _SEEDREAM55_BACKGROUNDS = ("auto", "transparent", "opaque")
-_SEEDREAM55_DEFAULT_MAX_IMAGES = 30
+_SEEDREAM55_DEFAULT_MAX_IMAGES = 5
 
 
 def _opt_int(raw: object) -> int | None:
@@ -329,7 +329,7 @@ async def seedream55_mapper(request, api: "SeedreamAPI") -> NodeOutput:
       - size:                 显式 "WxH"(仅图片生成,优先级高于档位)
       - ratio:                宽高比(档位模式下拼进 prompt;显式 WxH / 图层拆分忽略)
       - layer_decomposition:  图层拆分开关
-      - layer_max_images:     最大输出图片数 2~100(默认 30,含底图)
+      - layer_max_images:     最大输出图片数 2~100(默认 5,含底图)
       - text_recognition:     富文本 OCR 返回开关(默认 False)
       - background:           auto/transparent/opaque(仅图片生成;图层拆分禁止)
       - output_format:        "png"(默认)/"jpeg"(图层拆分只控制底图)

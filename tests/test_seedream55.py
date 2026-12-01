@@ -25,6 +25,7 @@ from RH_ComfyUI.utils.mappers.seedream import seedream55_mapper
 from RH_ComfyUI.utils.backends.seedream.api import SeedreamAPI
 from RH_ComfyUI.utils.mappers.seedream55_billing import (
     OUTPUT_COST_LOW_POINTS,
+    OUTPUT_COST_TOP_POINTS,
     INPUT_IMAGE_COST_POINTS,
     OUTPUT_COST_HIGH_POINTS,
     settle_seedream55_points,
@@ -250,11 +251,11 @@ def test_mapper_images_fallback_data_url():
 
 
 def test_mapper_layer_body_defaults():
-    """图层拆分:默认 max_images=30,options 不带 text_recognition。"""
+    """图层拆分:默认 max_images=5,options 不带 text_recognition。"""
     req = _make_request(prompt="", images=[_PNG], layer_decomposition=True)
     _, body = _run_mapper(req)
     assert body["layer_decomposition"] is True
-    assert body["layer_decomposition_options"] == {"max_images": 30}
+    assert body["layer_decomposition_options"] == {"max_images": 5}
     # prompt 留空 → 不传,由模型自动识别全部主要元素
     assert "prompt" not in body
     # background 不可出现在图层拆分
@@ -361,6 +362,7 @@ def test_billing_constants():
     assert INPUT_IMAGE_COST_POINTS == 5
     assert OUTPUT_COST_LOW_POINTS == 13
     assert OUTPUT_COST_HIGH_POINTS == 23
+    assert OUTPUT_COST_TOP_POINTS == 52
 
 
 @pytest.mark.parametrize(
@@ -388,8 +390,8 @@ def test_estimate_layer_mode_max_images():
     assert estimate_seedream55_points(1, "2K", layer_decomposition=True, layer_max_images=30) == 5 + 30 * 23
     # max_images 下限 clamp 到 2
     assert estimate_seedream55_points(1, "1K", layer_decomposition=True, layer_max_images=1) == 5 + 2 * 13
-    # 缺省 30
-    assert estimate_seedream55_points(1, "1K", layer_decomposition=True, layer_max_images=0) == 5 + 30 * 13
+    # 缺省 5
+    assert estimate_seedream55_points(1, "1K", layer_decomposition=True, layer_max_images=0) == 5 + 5 * 13
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -425,6 +427,20 @@ def test_settle_layer_mode_per_item_tiers():
         input_images=1,
     )
     assert settle_seedream55_points(usage) == 5 + 23 + 13 + 13
+
+
+def test_settle_top_tier_over_463m():
+    """单张 >4.63M 像素落 52 积分顶档(官方 4.63M<P≤8.30M 档)。"""
+    usage = _usage_with_raw([{"size": "2400x2400"}], input_images=1)  # 5.76M
+    assert settle_seedream55_points(usage) == 5 + 52
+
+
+def test_settle_top_tier_boundary():
+    """恰 4.63M 仍 23;超过即 52。"""
+    at = _usage_with_raw([{"size": "2152x2152"}])  # 4,631,104 ≤ 4,630,000? 4,631,104 > 4,630,000 → 52
+    assert settle_seedream55_points(at) == 52
+    just_under = _usage_with_raw([{"size": "2048x2048"}])  # 4.19M → 23
+    assert settle_seedream55_points(just_under) == 23
 
 
 def test_settle_input_images_fallback_to_raw_usage():

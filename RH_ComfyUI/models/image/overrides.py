@@ -289,7 +289,7 @@ class Seedream55ImageModel(ImagePipelineModel):
       size 仅档位或 auto;不支持 background。
     - 通用:safety_identifier ≤64 字符;仅 standard 提示词优化;
       不支持 sequential_image_generation / stream / tools。
-    - 计费:输入图 5 积分/张(首张起计),输出按像素 13/23 积分/张。
+    - 计费:输入图 5 积分/张(首张起计),输出按像素 13/23/52 积分/张(三档)。
     """
 
     # 像素积 / 宽高比上下界('WxH' 显式模式;同 Seedream 5.0 Pro 口径)

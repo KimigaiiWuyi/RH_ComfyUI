@@ -711,6 +711,8 @@ async def estimate_model_points(
     num_video_refs: int = 0,
     input_video_duration: Optional[float] = None,
     n: Optional[int] = None,
+    layer_decomposition: Optional[bool] = None,
+    layer_max_images: Optional[int] = None,
 ) -> dict[str, Any]:
     """根据用户实时选择的参数,估算某模型消耗的积分。
 
@@ -779,6 +781,8 @@ async def estimate_model_points(
                 num_video_refs=num_video_refs,
                 input_video_duration=input_video_duration,
                 n=n,
+                layer_decomposition=layer_decomposition,
+                layer_max_images=layer_max_images,
             ),
         }
 
@@ -797,6 +801,10 @@ async def estimate_model_points(
         params["input_video_duration"] = input_video_duration
     if n is not None:
         params["n"] = n
+    if layer_decomposition is not None:
+        params["layer_decomposition"] = layer_decomposition
+    if layer_max_images is not None:
+        params["layer_max_images"] = layer_max_images
 
     # 占位:estimate_cost 只调 len() 不读内容,避免下载真实媒体
     placeholder_images = [b""] * max(num_input_images, 0) if num_input_images > 0 else []
@@ -836,6 +844,8 @@ async def estimate_model_points(
                 num_video_refs=num_video_refs,
                 input_video_duration=input_video_duration,
                 n=n,
+                layer_decomposition=layer_decomposition,
+                layer_max_images=layer_max_images,
             ),
         }
 
@@ -863,6 +873,8 @@ async def estimate_model_points(
             num_video_refs=num_video_refs,
             input_video_duration=input_video_duration,
             n=n,
+            layer_decomposition=layer_decomposition,
+            layer_max_images=layer_max_images,
         ),
     }
 
@@ -879,6 +891,8 @@ def _build_echo_params(
     num_video_refs: int,
     input_video_duration: Optional[float] = None,
     n: Optional[int] = None,
+    layer_decomposition: Optional[bool] = None,
+    layer_max_images: Optional[int] = None,
 ) -> dict[str, Any]:
     """构造 estimate 返回值里的 params echo 字典,所有路径共用避免漂移。"""
     return {
@@ -892,6 +906,8 @@ def _build_echo_params(
         "num_video_refs": num_video_refs,
         "input_video_duration": input_video_duration,
         "n": n,
+        "layer_decomposition": layer_decomposition,
+        "layer_max_images": layer_max_images,
     }
 
 

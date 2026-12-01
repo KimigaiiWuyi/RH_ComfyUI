@@ -120,6 +120,8 @@ def test_estimate_params_normalized():
         "num_video_refs": 0,
         "input_video_duration": None,
         "n": None,
+        "layer_decomposition": None,
+        "layer_max_images": None,
     }
 
 
@@ -137,6 +139,28 @@ def test_estimate_partial_params():
         "num_video_refs": 0,
         "input_video_duration": None,
         "n": None,
+        "layer_decomposition": None,
+        "layer_max_images": None,
     }
     r_default = asyncio.run(estimate_model_points("gpt-image-2"))
     assert r["point_cost"] > r_default["point_cost"]
+
+
+def test_estimate_seedream55_layer_params():
+    """layer_decomposition/layer_max_images 透传进估算:拖滑杆积分实时变化。"""
+    off = asyncio.run(estimate_model_points("seedream5_5", image_size="2K", num_input_images=1))
+    on5 = asyncio.run(
+        estimate_model_points(
+            "seedream5_5", image_size="2K", num_input_images=1, layer_decomposition=True, layer_max_images=5
+        )
+    )
+    on30 = asyncio.run(
+        estimate_model_points(
+            "seedream5_5", image_size="2K", num_input_images=1, layer_decomposition=True, layer_max_images=30
+        )
+    )
+    assert off["point_cost"] == 5 + 23
+    assert on5["point_cost"] == 5 + 5 * 23
+    assert on30["point_cost"] == 5 + 30 * 23
+    assert on5["params"]["layer_decomposition"] is True
+    assert on5["params"]["layer_max_images"] == 5

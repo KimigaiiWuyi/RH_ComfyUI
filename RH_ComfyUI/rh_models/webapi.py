@@ -186,6 +186,8 @@ async def estimate_model_cost(
     num_video_refs: int = 0,
     input_video_duration: Optional[float] = None,
     n: Optional[int] = None,
+    layer_decomposition: Optional[bool] = None,
+    layer_max_images: Optional[int] = None,
 ) -> dict[str, object]:
     """根据用户实时选择的参数,估算某模型消耗的积分。
 
@@ -205,6 +207,10 @@ async def estimate_model_cost(
     「输入视频时长」;未传时按每段默认 5 秒 × 段数估算。
     n 为出图张数。未传时不放进 params,按 1 张估算。
     例:``GET /models/estimate?model=qwen-image-2.1-turbo&ratio=1:1&image_size=1K&n=2``
+    layer_decomposition / layer_max_images 为 Seedream 5.5 图层拆分开关与最大输出
+    图片数(含底图),拖动该滑杆时透传以实时预览拆分预扣。
+    例:``GET /models/estimate?model=seedream5_5&image_size=2K&num_input_images=1``
+    ``&layer_decomposition=true&layer_max_images=5``
 
     对未覆盖 ``estimate_cost()`` 的模型,返回其静态 point_cost。
     """
@@ -220,6 +226,8 @@ async def estimate_model_cost(
         num_video_refs=num_video_refs,
         input_video_duration=input_video_duration,
         n=n,
+        layer_decomposition=layer_decomposition,
+        layer_max_images=layer_max_images,
     )
 
 

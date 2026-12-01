@@ -2272,7 +2272,7 @@ class Seedream55Def(Seedream55ImageModel):
     - 多轮编辑一致性:把上一轮输出 URL 作为 image 回喂,保持角色/场景一致;
     - 原生 RGBA:background=transparent 生成带透明通道的 PNG;
     - 图层拆分(layer_decomposition):1 底图 + ≤99 透明图层,
-      layer_decomposition_options.max_images 2~100(默认 30,含底图),
+      layer_decomposition_options.max_images 2~100(默认 5,含底图),
       text_recognition 逐文字层返回 OCR 文本/位置/样式;
     - size 档位 1K/1.5K/2K(拆分场景额外支持 auto),或显式 'WxH' 像素
       (像素积 [921600, 4624220]、宽高比 [1/16,16],validate 收口);
@@ -2310,7 +2310,7 @@ class Seedream55Def(Seedream55ImageModel):
                 "多图参考(0~10 张)、1K/1.5K/2K 档位或显式像素尺寸。"
                 "\n"
                 "图层拆分:开 layer_decomposition 后恰需 1 张输入图;"
-                "layer_max_images 控制最大输出图片数(2~100,默认 30,含底图);"
+                "layer_max_images 控制最大输出图片数(2~100,默认 5,含底图);"
                 "text_recognition 为真时逐文字层返回 OCR 文本与样式;"
                 "拆分场景 prompt 可留空(模型自动识别全部主要元素),"
                 "size 仅档位或 auto,不支持显式像素与 background。"
@@ -2321,7 +2321,8 @@ class Seedream55Def(Seedream55ImageModel):
                 "transparent 背景必须配 png 输出。"
                 "\n"
                 "计费:输入图 5 积分/张;输出图 ≤2.61M 像素 13 积分、"
-                "2.61M~4.63M 像素 23 积分;图层拆分按实际张数与像素结算。"
+                "2.61M~4.63M 像素 23 积分、>4.63M 像素 52 积分;"
+                "图层拆分按实际张数与各层像素逐张结算。"
                 "\n"
                 "凭证:复用 Seedance 面板的火山方舟 API Key,与 Seedance 视频共用。"
                 "\n"
@@ -2397,11 +2398,11 @@ class Seedream55Def(Seedream55ImageModel):
                 ),
                 "layer_max_images": PortSpec(
                     type=PortType.INTEGER,
-                    default=30,
+                    default=5,
                     minimum=2,
                     maximum=100,
                     title="最大拆分图层数量",
-                    description="图层拆分最大输出图片数(含底图),2~100,默认 30;越大越贵",
+                    description="图层拆分最大输出图片数(含底图),2~100,默认 5;越大越贵",
                 ),
                 "text_recognition": PortSpec(
                     type=PortType.BOOLEAN,
