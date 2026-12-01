@@ -372,7 +372,7 @@ def test_upgrade_task_record_spend_index_only_drops_legacy_definition() -> None:
                         "CREATE TABLE rhcomfyuitaskrecord ("
                         "id INTEGER PRIMARY KEY, bot_id TEXT, created_at INTEGER, "
                         "user_id TEXT, status TEXT, point_cost INTEGER, "
-                        "elapsed_ms INTEGER, task_type TEXT)"
+                        "elapsed_ms INTEGER, task_type TEXT, task_name TEXT, backend_model TEXT)"
                     )
                 )
                 await conn.execute(
@@ -399,6 +399,16 @@ def test_upgrade_task_record_spend_index_only_drops_legacy_definition() -> None:
                         "(bot_id, created_at, user_id, status, point_cost, elapsed_ms, task_type)"
                     )
                 )
+                assert await upgrade_task_record_spend_index(conn) is True
+
+                await conn.execute(
+                    text(
+                        "CREATE INDEX ix_rhcomfyuitaskrecord_bot_created_user_spend "
+                        "ON rhcomfyuitaskrecord "
+                        "(bot_id, created_at, user_id, status, point_cost, elapsed_ms, "
+                        "task_type, task_name, backend_model)"
+                    )
+                )
                 assert await upgrade_task_record_spend_index(conn) is False
                 kept = (
                     await conn.execute(
@@ -409,6 +419,21 @@ def test_upgrade_task_record_spend_index_only_drops_legacy_definition() -> None:
                     )
                 ).all()
                 assert len(kept) == 1
+                plan = (
+                    await conn.execute(
+                        text(
+                            "EXPLAIN QUERY PLAN "
+                            "SELECT task_name, backend_model, task_type, COUNT(*), "
+                            "SUM(CASE WHEN status = 'ok' THEN point_cost ELSE 0 END) "
+                            "FROM rhcomfyuitaskrecord "
+                            "WHERE bot_id = 'canvas' AND created_at >= 100 AND created_at <= 200 "
+                            "GROUP BY task_name, backend_model, task_type"
+                        )
+                    )
+                ).all()
+                assert any(
+                    "COVERING INDEX ix_rhcomfyuitaskrecord_bot_created_user_spend" in str(row[-1]) for row in plan
+                )
         finally:
             await engine.dispose()
 

@@ -1216,7 +1216,7 @@ class RHComfyuiTaskRecord(SQLModel, table=True):
     # 复合索引: admin stats / list / TOP 用户 主路径 (bot_id + 时间/用户/状态)
     # 严格前缀单列/短列索引已清理（由下方多列覆盖索引承担），旧库由 exec_list 删除
     __table_args__ = (
-        # covering: 时间窗聚合积分/状态/耗时/类型,避免回含 JSON 的宽行
+        # covering: 时间窗聚合积分/状态/耗时/类型/模型,避免回含 JSON 的宽行
         Index(
             "ix_rhcomfyuitaskrecord_bot_created_user_spend",
             "bot_id",
@@ -1226,6 +1226,8 @@ class RHComfyuiTaskRecord(SQLModel, table=True):
             "point_cost",
             "elapsed_ms",
             "task_type",
+            "task_name",
+            "backend_model",
         ),
         Index("ix_rhcomfyuitaskrecord_bot_user_created", "bot_id", "user_id", "created_at"),
         Index("ix_rhcomfyuitaskrecord_bot_status_created", "bot_id", "status", "created_at"),
@@ -2761,9 +2763,10 @@ exec_list.extend(
         "ALTER TABLE rhbind ADD COLUMN refreshed_at_week INTEGER DEFAULT 0",
         'ALTER TABLE rhbind ADD COLUMN vip_tier VARCHAR(16) DEFAULT "free"',
         # ── admin stats 复合索引(与 SQLModel __table_args__ 对齐;旧库启动补齐) ──
-        # 旧 5 列同名索引由下方 _upgrade_rh_task_record_spend_index 按需删除后再建
+        # 旧 5/7 列同名索引由下方 _upgrade_rh_task_record_spend_index 按需删除后再建
         "CREATE INDEX IF NOT EXISTS ix_rhcomfyuitaskrecord_bot_created_user_spend "
-        "ON rhcomfyuitaskrecord (bot_id, created_at, user_id, status, point_cost, elapsed_ms, task_type)",
+        "ON rhcomfyuitaskrecord (bot_id, created_at, user_id, status, point_cost, elapsed_ms, "
+        "task_type, task_name, backend_model)",
         "CREATE INDEX IF NOT EXISTS ix_rhcomfyuitaskrecord_bot_user_created "
         "ON rhcomfyuitaskrecord (bot_id, user_id, created_at)",
         "CREATE INDEX IF NOT EXISTS ix_rhcomfyuitaskrecord_bot_status_created "
@@ -2801,6 +2804,8 @@ _SPEND_COVERING_INDEX_COLS = (
     "point_cost",
     "elapsed_ms",
     "task_type",
+    "task_name",
+    "backend_model",
 )
 
 
@@ -2834,4 +2839,4 @@ async def _upgrade_rh_task_record_spend_index() -> None:
     async with engine.begin() as conn:
         dropped = await upgrade_task_record_spend_index(conn)
     if dropped:
-        logger.info("[RH_ComfyUI] 检测到旧版 spend 覆盖索引，已删除等待重建为 7 列索引")
+        logger.info("[RH_ComfyUI] 检测到旧版 spend 覆盖索引，已删除等待重建为 9 列索引")
