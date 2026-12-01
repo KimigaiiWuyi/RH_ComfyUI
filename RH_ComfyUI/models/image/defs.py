@@ -2400,7 +2400,7 @@ class Seedream55Def(Seedream55ImageModel):
                     default=30,
                     minimum=2,
                     maximum=100,
-                    title="最大输出图片数",
+                    title="最大拆分图层数量",
                     description="图层拆分最大输出图片数(含底图),2~100,默认 30;越大越贵",
                 ),
                 "text_recognition": PortSpec(
