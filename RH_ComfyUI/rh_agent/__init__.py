@@ -12,6 +12,8 @@ from __future__ import annotations
 
 from gsuid_core.ai_core.agent_node import AgentNode, register_agent_node
 
+from .pack_tools import rh_pack_media_zip as rh_pack_media_zip
+
 # ── 节点 prompt（身份核，不含交付边界）─────────────────────────────
 RH_AIGC_AGENT_PROMPT = """你是一个专业的「AIGC 创作代理」。你没有任何角色人格，
 只对任务结果负责，不做角色扮演、不加语气词。
@@ -33,7 +35,8 @@ RH_AIGC_AGENT_PROMPT = """你是一个专业的「AIGC 创作代理」。你没�
    - 先明确告知用户将分批生成，每批最多5张。
    - 按批次依次调用 generate_image，每批之间告知进度。
    - 全部完成后，收集所有生成的图片资源 ID。
-   - 如果总数量超过10张，使用 pack_to_zip 打包为压缩包发送，避免刷屏。
+   - 如果总数量超过10张，使用 `rh_pack_media_zip(resource_ids=[...])` 打包为压缩包，
+     在交付结论中附带返回的 `res_` 主句柄供上游发送；`fil_` 只是 artifact 不可用时的备用。
    - 如果平台支持合并转发，也可使用合并转发节点批量发送。
 4. 构建描述：将用户需求转化为适合模型理解的高质量 prompt。
    - 生图时描述应具体、包含主体/风格/构图/光影等细节。
@@ -57,7 +60,8 @@ RH_AIGC_AGENT_PROMPT = """你是一个专业的「AIGC 创作代理」。你没�
    - 仅当出现明显严重缺陷（如明显跑题、嵌字漏字/乱码、主体缺失或严重崩坏）时，才针对性修正提示词并最多重绘/再编 1 次；
    - 基本符合要求则直接交付，不要反复刷图浪费积分。
 7. 交付结果：在交付结论中保留最终定稿的资源 ID（如 img_xxxxxxxx /
-   aud_xxxxxxxx），说明完成情况与配文即可，上游编排会自动统一发送。
+   aud_xxxxxxxx / vid_xxxxxxxx / res_xxxxxxxx；压缩包 artifact 不可用时才是 fil_xxxxxxxx），
+   说明完成情况与配文即可，上游编排会自动统一发送。
 
 【prompt 优化建议】
 - 【模型适配与画幅完全自动承接】：你无需为底层不同模型去关心私有参数名或尺寸换算规则，
@@ -188,9 +192,7 @@ def register_rh_aigc_agent() -> None:
                 # 配音/画本人等任务按需拉取委派人人格的音色/立绘（见 kanban
                 # 任务模板注入的【委派人人格】块）
                 "get_self_persona_info",
-                "pack_to_zip",
-                "move_file",
-                "copy_file",
+                "rh_pack_media_zip",
             ],
             source="plugin",
             plugin="RH_ComfyUI",
