@@ -62,6 +62,7 @@ async def submit(
     bot_id: Optional[str] = None,
     group_id: Optional[str] = None,
     strict_create_once: bool = False,
+    dispatch_priority: int = 0,
     **kwargs: Any,
 ) -> GenerationResult:
     """提交生成任务:同步阻塞到完成。
@@ -78,6 +79,9 @@ async def submit(
         group_id: 触发者群号(私聊为空),同上。
         strict_create_once: 新回执任务启用；共用 HTTP client 不重试写请求，
                             模型错误不重跑或换通道。查询/下载重试不变。
+        dispatch_priority: 调度保留参数（不进入 request.params）；两档语义：
+                           <= 0 为交互式前台（默认 0），> 0 为后台批量任务。
+                           单独的 ``priority`` 不是调度保留键，会按未知键进入 params。
         **kwargs: 组装进 GenerationRequest。已知字段进顶层;
                   未知键(frame_mode / image_size / task_mode 等)并入 params。
                   ``channel``:对应 ``GET /models`` 的 ``channels[].name``;
@@ -93,6 +97,9 @@ async def submit(
         RuntimeError: 后端 Adapter 未注册。
         Exception: Adapter 自身抛出的错误。
     """
+    if not isinstance(dispatch_priority, int) or isinstance(dispatch_priority, bool):
+        raise ValueError("dispatch_priority must be an integer")
+
     # 延迟导入:避免 RH_ComfyUI 导入阶段就触发整个模型注册链。
     # 必须在 外部插件 等下游插件被加载前保证注册表已初始化
     # (由 RH_ComfyUI/__init__.py 的 @on_core_start 钩子负责)。
@@ -162,6 +169,7 @@ async def submit(
         on_progress=on_progress,
         group_id=group_id or "",
         trace_id=request.trace_id or "",
+        dispatch_priority=dispatch_priority,
     )
     from .core.dispatch.vendor_gate import task_record_required_scope
     from .utils.backends.http_retry import strict_create_once_scope
@@ -213,6 +221,7 @@ async def submit_seedance25_final(
     user_id: Optional[str] = None,
     trace_id: Optional[str] = None,
     strict_create_once: bool = False,
+    dispatch_priority: int = 0,
 ) -> GenerationResult:
     """用样片任务号生成 Seedance 2.5 的 1080p 成片。
 
@@ -220,8 +229,11 @@ async def submit_seedance25_final(
     ``metadata["vendor_task_id"]``。必须能找到该用户的成功样片,且在 7 天内。
     未传 ``channel`` 时从消费记录钉扎,传入则必须与样片通道相同。
     ``duration`` 与 ``input_video_duration`` 只参与本地计价,不会上行。
-    ``user_id`` 必须与样片消费行一致。
+    ``user_id`` 必须与样片消费行一致。``dispatch_priority`` 沿用 ``submit`` 的两档调度语义。
     """
+    if not isinstance(dispatch_priority, int) or isinstance(dispatch_priority, bool):
+        raise ValueError("dispatch_priority must be an integer")
+
     from .utils.backends.seedance.draft import resolve_seedance25_final
 
     planned = await resolve_seedance25_final(
@@ -256,6 +268,7 @@ async def submit_seedance25_final(
         bot_id=bot_id,
         group_id=group_id,
         strict_create_once=strict_create_once,
+        dispatch_priority=dispatch_priority,
         **kwargs,
     )
 

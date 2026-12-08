@@ -95,15 +95,14 @@ elapsed_ms / error / request_body_json / extra_params_json`。
 
 ## 5.4 并发闸(core/dispatch/concurrency.py)
 
-- 全局 Semaphore 限制同时执行的生成任务总数(`PLUGIN_CONFIG.Max_Concurrency`);
-- **上限热更新**:每次取闸都重读配置,数值变了就换一把新信号量 —— 新任务立刻
-  按新上限排队;已在执行的任务持有旧许可自然完成(收缩上限时总并发随旧任务
-  完成逐渐收敛,不中断在跑任务)。模型级闸同理跟随 `max_concurrency` 类属性;
-- 模型级:类属性 `max_concurrency > 0` 时叠加模型自己的闸
-  (适合本地显卡型 backend);
-- 排队发生在扣费之后 —— 这是有意为之(占坑即占预算),排队过长的
-  体验问题靠 on_progress 回调向用户播报;总时长兜底由 §5.1 的
-  `Dispatch_Timeout` 超时预算负责。
+- 两层两档优先级并发闸（`_PriorityGate`）：
+  1. 供应商全局闸（`channel_slot`，key=`channel.name`，上限 `Channel_Concurrency`，默认 10；`runninghub / rh_app / comfyui` 归一至共享池 `rh`，上限 `RH_Channel_Concurrency`，默认 1）；
+  2. 模型×通道闸（`channel_slot_for_model`，上限 `min(通道基线, model.max_concurrency)`）。
+- **两档前后台隔离**：调度优先级严格归一为两档 —— `dispatch_priority <= 0` 为交互式前台（tier=0），`dispatch_priority > 0` 为后台批量任务（tier=1），同档内严格 FIFO。
+  - `limit >= 2` 时按 `FG_Reserved_Slots`（默认 `0` = 自动 `max(1, limit // 3)`）为前台预留槽位，后台上限 `bg_limit = max(1, limit - fg_reserved)`；`channel_has_capacity` 同步感知 `bg_limit`；
+  - `limit == 1` 时前台请求优先排在所有排队后台单之前。
+- **原地安全热更新**：先比较有效 `(limit, fg_reserved)`；未变时直接复用。存在在途许可或等待队列时原地调用 `reconfigure()` 并按需唤醒等待者，严禁丢弃在途闸导致突破上游并发上限；仅在空载且 `limit` 变更时替换对象。
+- 排队发生在扣费之后 —— 这是有意为之（占坑即占预算），排队过长的体验问题靠 `on_progress` 回调播报；总时长兜底由 §5.1 的 `Dispatch_Timeout` 超时预算负责。
 
 ## 5.5 历史单按供应商 usage 回算
 

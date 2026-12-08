@@ -176,6 +176,9 @@ async def _cancel_bound_remote(ag: ActiveGeneration | None) -> None:
 async def dispatch(request: GenerationRequest, ctx: DispatchContext) -> GenerationResult:
     from ..routing.router import route
 
+    if not isinstance(ctx.dispatch_priority, int) or isinstance(ctx.dispatch_priority, bool):
+        raise ValueError("dispatch_priority must be an integer")
+
     # 在校验/normalize/上下文回填之前冻结输入,保证统计表记录调用方原始请求。
     request_body = mask_body(request)
     # 成片在校验前钉扎样片通道和计价时长,命令与 submit 走同一处
@@ -251,11 +254,15 @@ async def dispatch(request: GenerationRequest, ctx: DispatchContext) -> Generati
 
     async def _run_slotted() -> NodeOutput:
         # 并发闸全部在 model.run() 内部(channel_slot + channel_slot_for_model 两层);
-        # 本层仅做超时预算 + 日志。详见 core/dispatch/concurrency.py。
+        # 本层透传调度优先级(<=0=前台, >0=后台)与超时预算。详见 core/dispatch/concurrency.py。
+        from .concurrency import dispatch_priority_scope
+
         logger.info(
-            f"[dispatch] 执行生成: task={request.task_type.value}, model={model.name}, entry={ctx.billing.entry_point}"
+            f"[dispatch] 执行生成: task={request.task_type.value}, model={model.name}, "
+            f"entry={ctx.billing.entry_point}, dispatch_priority={ctx.dispatch_priority}"
         )
-        return await model.run(request, on_progress=ctx.on_progress)
+        with dispatch_priority_scope(ctx.dispatch_priority):
+            return await model.run(request, on_progress=ctx.on_progress)
 
     try:
         live = active_reg.get_by_trace(trace) if trace else None

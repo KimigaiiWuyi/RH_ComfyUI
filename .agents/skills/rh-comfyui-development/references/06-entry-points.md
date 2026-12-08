@@ -70,6 +70,7 @@ Agent 智能选型的数据源(用户没指定模型时):
 - `submit(..., channel=)` 钉扎 **`channels[].name` 实例名**(空/`auto`=负载均衡)。
   家族 id(`gateway`)或未声明名 → `ValidationError`,扣费前拦截。
   公开预校验:`resolve_channel_pin`。详见 [§四](./04-channels-and-providers.md)。
+- `submit(..., dispatch_priority=0)` 为调度层保留参数（不进入 `request.params`，强制校验为 `int` 非 `bool`）：`<= 0` 为交互式前台，`> 0` 为后台批量任务，见 [§5.4](./05-billing-and-telemetry.md#54-并发闸coredispatchconcurrencypy)。单独的 `priority` **不是**调度键，仍按未知 kwargs 进入 `params`，可避免占用模型私有参数命名空间。
 
 ## 6.4 新增入口的标准姿势
 

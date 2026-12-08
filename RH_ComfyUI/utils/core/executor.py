@@ -135,8 +135,8 @@ async def execute_generation(
 ) -> GenerationResult:
     """统一执行入口:根据节点指定的 Adapter,分发执行
 
-    这是整个系统的唯一执行路径,命令和 AI 工具都走这里。
-    受全局 Semaphore 限流控制,所有 Adapter 共享同一并发限制。
+    这是旧 Pipeline 架构的兼容入口;当前生产唯一执行路径是 core.dispatch.dispatch()。
+    这里的旧 Semaphore 仅为兼容保留,生产并发闸由 core.dispatch.concurrency 提供。
     生成完成后自动保存到 OUTPUT_PATH,并包装为 GenerationResult。
 
     Args:

@@ -23,6 +23,7 @@ class DispatchContext:
     on_model_selected: Optional[OnModelSelected] = None
     group_id: str = ""
     trace_id: str = ""
+    dispatch_priority: int = 0
 
 
 __all__ = ["DispatchContext", "OnModelSelected"]

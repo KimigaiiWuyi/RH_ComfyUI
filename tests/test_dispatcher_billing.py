@@ -86,6 +86,7 @@ class FakeModel(AIGCGenerationBase):
 
     def __init__(self, *, fail: bool = False) -> None:
         self.fail = fail
+        self.seen_dispatch_tier: int | None = None
 
     def input_schema(self) -> dict[str, PortSpec]:
         return {"prompt": PortSpec(type=PortType.TEXT, required=True)}
@@ -96,15 +97,19 @@ class FakeModel(AIGCGenerationBase):
     async def execute_on_channel(
         self, request: GenerationRequest, binding: ChannelBinding, *, on_progress: Optional[Any] = None
     ) -> NodeOutput:
+        from RH_ComfyUI.core.dispatch.concurrency import current_dispatch_priority
+
+        self.seen_dispatch_tier = current_dispatch_priority()
         if self.fail:
             raise ChannelError("上游挂了", retryable=False)
         return NodeOutput(output_type="image", data=b"png", mime_type="image/png")
 
 
-def _ctx(policy: FakePolicy) -> DispatchContext:
+def _ctx(policy: FakePolicy, *, dispatch_priority: int = 0) -> DispatchContext:
     return DispatchContext(
         billing=BillingContext(user_id="u1", bot_id="test", entry_point="command"),
         policy=policy,
+        dispatch_priority=dispatch_priority,
     )
 
 
@@ -146,6 +151,37 @@ def test_success_commits(registered_model, monkeypatch):
     assert result.data == b"png"
     assert policy.commits == 1 and policy.refunds == 0
     assert policy.balance == 95
+
+
+def test_dispatch_priority_reaches_model_execution(registered_model, monkeypatch):
+    from enum import IntEnum
+
+    class _Tier(IntEnum):
+        BACKGROUND = 10
+
+    _mute_recording(monkeypatch)
+    policy = FakePolicy()
+    result = asyncio.run(
+        dispatch(
+            GenerationRequest(task_type=TaskType.IMAGE, prompt="cat", model="fake_dispatch_model"),
+            _ctx(policy, dispatch_priority=_Tier.BACKGROUND),
+        )
+    )
+    assert result.data == b"png"
+    assert registered_model.seen_dispatch_tier == 1
+
+
+def test_invalid_dispatch_priority_rejected_before_billing(registered_model, monkeypatch):
+    _mute_recording(monkeypatch)
+    policy = FakePolicy()
+    with pytest.raises(ValueError, match="dispatch_priority"):
+        asyncio.run(
+            dispatch(
+                GenerationRequest(task_type=TaskType.IMAGE, prompt="cat", model="fake_dispatch_model"),
+                _ctx(policy, dispatch_priority=True),
+            )
+        )
+    assert policy.reserved == 0 and policy.balance == 100
 
 
 def test_auto_channel_pin_still_dispatches(registered_model, monkeypatch):

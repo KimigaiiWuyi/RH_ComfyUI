@@ -28,7 +28,7 @@ ruff check RH_ComfyUI          # 风格检查(120 列,按显示宽度计 CJK)
 | `test_model_catalog.py` | /models 可用性以通道为准、纯 ABC 模型进清单 |
 | `test_model_schema.py` | 各模型 input_schema 与能力声明一致性 |
 | `test_http_contract.py` | ★ HTTP 契约快照(golden test):ModelEntry / 目录顶层 / channels 项的字段名与类型冻结,红线 4 的 CI 强制 |
-| `test_concurrency_reload.py` | Max_Concurrency / 模型级并发闸热更新与非法值回落 |
+| `test_concurrency_reload.py` | 两层两档并发闸、前台/后台隔离、热更新不丢在途许可、取消清理与非法配置回落 |
 | `test_provider_stats.py` | 供应商对账命令渲染(聚合行 + 熔断快照) |
 | `test_video_normalize.py` | 视频预处理下沉:normalize() 统一缩放 images 与 ordered_content 图片项 |
 | `test_cancel_generation.py` | cancel 登记/远程 bind、`rh_app`≠`comfyui` 通道 remote cancel、`can_resume`、模型 cancel 标志 |

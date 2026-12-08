@@ -149,23 +149,11 @@ PRIORITY = {
 
 当某个任务类型的所有 Pipeline 都不可用时抛出。
 
-### 4. 统一执行器 [`executor.py`](RH_ComfyUI/utils/core/executor.py:1)
+### 4. 旧执行器兼容层 [`executor.py`](RH_ComfyUI/utils/core/executor.py:1)
 
-[`execute_generation(request, pipeline)`](RH_ComfyUI/utils/core/executor.py:30) 是整个系统的**唯一执行路径**：
+[`execute_generation(request, pipeline)`](RH_ComfyUI/utils/core/executor.py:30) 是旧 Pipeline 架构的兼容入口，仅保留给外部旧 import；当前生产路径唯一执行点是 `core.dispatch.dispatch()`。
 
-```python
-async def execute_generation(request, pipeline) -> GenerationResult:
-    backend = backend_registry.get(pipeline.backend)  # 获取后端
-    sem = _get_semaphore()  # 获取并发信号量
-    async with sem:  # 受限流控制
-        result = await backend.execute(request, pipeline)  # 分发执行
-        result.pipeline_used = pipeline.name
-        result.model_used = pipeline.display_name
-        result.cost_points = pipeline.point_cost
-        return result
-```
-
-**并发控制：** 使用全局 `asyncio.Semaphore`，并发数由配置 `Max_Concurrency` 控制，所有后端共享同一限制。
+**并发控制：** 生产并发闸由 `core/dispatch/concurrency.py` 提供，按供应商通道与 `(model, channel)` 两层限制，并支持 `dispatch_priority` 前台/后台两档隔离。`Max_Concurrency` 已废弃；非 RH 通道使用 `Channel_Concurrency`，RunningHub 共享池使用 `RH_Channel_Concurrency`。
 
 ### 5. 命令解析器 [`parser.py`](RH_ComfyUI/utils/core/parser.py:1)
 

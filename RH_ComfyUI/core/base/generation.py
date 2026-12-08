@@ -425,12 +425,19 @@ class AIGCGenerationBase(ABC):
         strict = is_strict_create_once()
         ordered = self.balancer().order_candidates(scope=self.name, candidates=bindings, strict=strict)
 
-        from ..dispatch.concurrency import channel_slot, channel_has_capacity, channel_slot_for_model
+        from ..dispatch.concurrency import (
+            channel_slot,
+            channel_has_capacity,
+            channel_slot_for_model,
+            current_dispatch_priority,
+        )
 
-        # 供应商软排序:满载(在途数 ≥ 并发上限)的通道排到末尾,优先溢到空闲供应商,
-        # 避免阻塞在繁忙供应商的信号量上;组内保持负载均衡给出的顺序
+        dispatch_priority = current_dispatch_priority()
+
+        # 供应商软排序:满载(在途数 ≥ 并发上限或后台上限)的通道排到末尾,优先溢到空闲供应商,
+        # 避免阻塞在繁忙供应商的闸上;组内保持负载均衡给出的顺序
         if len(ordered) > 1:
-            free = [b for b in ordered if channel_has_capacity(b.channel.name)]
+            free = [b for b in ordered if channel_has_capacity(b.channel.name, priority=dispatch_priority)]
             if free:
                 ordered = free + [b for b in ordered if b not in free]
 
@@ -497,8 +504,8 @@ class AIGCGenerationBase(ABC):
                         #   1. 供应商全局闸(channel.name):防同一 channel 被多模型一起打爆
                         #   2. (model, channel) 闸:防单一模型在单一 channel 上挤爆
                         #      上限 = min(Channel_Concurrency, model.max_concurrency)
-                        async with channel_slot(binding.channel.name):
-                            async with channel_slot_for_model(self, binding.channel.name):
+                        async with channel_slot(binding.channel.name, priority=dispatch_priority):
+                            async with channel_slot_for_model(self, binding.channel.name, priority=dispatch_priority):
                                 # 排队仍算未接触厂商；第一次真正执行前才通知宿主收口。
                                 if not vendor_create_notified:
                                     from ..dispatch.vendor_gate import notify_vendor_create_starting

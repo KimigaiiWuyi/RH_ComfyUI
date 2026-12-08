@@ -146,6 +146,7 @@ uv run basedpyright
 11. 看板「供应商顺序」= `channel_bindings()` 的声明顺序(负载均衡的输入顺序),不是负载均衡后的实际投递顺序。
 12. 后端只报事实(HTTP status + stage / transport exc):`from_http` / `from_transport` / `classify_*` 统一分类,**禁止手写 `retryable=` / `transient=`**;`strict_create_once` 语义是「不重复建单」而非「不换源」(REJECTED/BEFORE_SEND 仍换源);已受理任务(有 vendor_task_id)绝不换源。
 13. **积分口径恒定 `1 积分 = 1 分钱`**(Core 根 `AGENTS.md` §1.14)。外部价必须换算:CNY `×100`,USD `×7×100`;供应商私有单位先折成元/美元。曾按「`$1=100 积分`」在 kling / fal / nanobanana / fish TTS 少收约 7 倍——写新计费文件时先看本行,别再抄错口径。
+14. **两档调度优先级与前台预留**：`dispatch()` / `api.submit(..., dispatch_priority=...)` 仅分两档（`<=0` 前台、`>0` 后台；单独的 `priority` 不是调度保留键，仍透传进 `request.params`）。通道并发走 `_PriorityGate`，当通道上限 `>=2` 时按 `FG_Reserved_Slots`（`0` 为自动 `max(1, limit // 3)`，至少保留 1 槽）预留给前台，后台上限为 `limit - fg_reserved` 且排队让位于前台；配置热更回落判断 `channel_has_capacity()` 对后台档位必须比较 `inflight_bg < bg_limit`（不得用含前台在内的 `inflight_total` 误拒后台）。
 
 ## Security notes
 

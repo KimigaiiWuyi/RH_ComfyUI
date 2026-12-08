@@ -34,10 +34,17 @@ PLUGIN_CONFIG_DEFAULT: Dict[str, GSC] = {
     "RH_Channel_Concurrency": GsIntConfig(
         "RunningHub 共享并发数（rh_app / runninghub / comfyui 共用一把闸）",
         "这三条通道共用同一 RH 账户并发配额；上游超限返回 421 TASK_QUEUE_MAXED（请自行排队）。"
-        "本地用同一把信号量串行化，超限请求排队等待而不是打到上游报错。默认 1。"
+        "本地用同一把并发闸串行化，超限请求排队等待而不是打到上游报错。默认 1。"
         "改动即刻生效",
         1,
         options=[1, 2, 3, 5, 10],
+    ),
+    "FG_Reserved_Slots": GsIntConfig(
+        "前台预留并发槽数（0=自动 max(1, limit//3)，仅 limit>=2 生效）",
+        "后台批量任务（dispatch_priority>0）与交互式前台请求（dispatch_priority<=0）共用通道并发闸时，"
+        "为前台保留的最小并发槽数；limit=1 时前台到达优先排在后台排队单之前。",
+        0,
+        options=[0, 1, 2, 3, 5],
     ),
     "Dispatch_Timeout": GsIntConfig(
         "单任务超时预算（秒）",
