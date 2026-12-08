@@ -13,6 +13,12 @@ AI Studio 与 Vertex 使用同一套模型 ID。``Gemini_Image_Use_Vertex``
 只决定 ``_build_client``(api_key,或 project/location/凭证);
 ``generate_content`` 的 model 与 image_config 不随开关变化。
 
+Nano Banana 3 (``gemini-nano-banana-3``) 新增的 v1beta 字段
+(``imageConfig.background`` / ``imageConfig.task`` /
+``responseFormat.image.mimeType`` / ``Part.imageMetadata.referenceType``)
+经 ``types.HttpOptions(extra_body=...)`` 递归合入 SDK 请求体,
+同时兼容 AI Studio、自定义反代与 VertexAI。
+
 进程重启后若统计里还留着旧 interaction id,``resume_interaction`` /
 ``cancel_interaction`` 仍走 Interactions,仅用于历史任务。
 """
@@ -22,6 +28,8 @@ from __future__ import annotations
 import base64
 import asyncio
 from typing import TYPE_CHECKING, Any, Optional
+from dataclasses import dataclass
+from collections.abc import Sequence
 
 import httpx
 
@@ -45,6 +53,43 @@ _TERMINAL_STATUSES = frozenset(
         "incomplete",
     }
 )
+
+_IMAGE_BG_TO_WIRE: dict[str, str] = {
+    "auto": "AUTO",
+    "transparent": "TRANSPARENT",
+    "opaque": "OPAQUE",
+}
+
+_IMAGE_TASK_TO_WIRE: dict[str, str] = {
+    "upscale": "UPSCALE",
+    "svg_layering": "SVG_LAYERING",
+}
+
+_IMAGE_MIME_TO_WIRE: dict[str, str] = {
+    "image/png": "IMAGE_PNG",
+    "png": "IMAGE_PNG",
+    "image/jpeg": "IMAGE_JPEG",
+    "image/jpg": "IMAGE_JPEG",
+    "jpeg": "IMAGE_JPEG",
+    "jpg": "IMAGE_JPEG",
+}
+
+
+@dataclass(frozen=True)
+class GeminiInputImage:
+    """发给 Gemini 的输入图片(可选标定 BASE_IMAGE / MASK 角色)。"""
+
+    data: bytes
+    mime_type: str = ""
+    reference_type: str | None = None
+
+
+@dataclass(frozen=True)
+class GeminiGeneratedOutput:
+    """Gemini generate_content 单条输出产物(图片或 SVG)。"""
+
+    data: bytes
+    mime_type: str
 
 
 def _inline_image_part(img: bytes) -> dict[str, Any]:
@@ -80,6 +125,46 @@ def _sdk_thinking_level(level: str) -> ThinkingLevel | None:
     if key == "high":
         return types.ThinkingLevel.HIGH
     return None
+
+
+def _normalize_input_images(
+    images: list[bytes] | None,
+    input_images: list[GeminiInputImage] | None,
+) -> list[GeminiInputImage]:
+    from ...image_process import image_mime_from_bytes
+
+    if input_images is not None:
+        return [
+            GeminiInputImage(
+                data=item.data,
+                mime_type=item.mime_type or image_mime_from_bytes(item.data),
+                reference_type=item.reference_type,
+            )
+            for item in input_images
+            if item.data
+        ]
+    return [GeminiInputImage(data=img, mime_type=image_mime_from_bytes(img)) for img in (images or []) if img]
+
+
+def _build_wire_contents_with_metadata(
+    prompt: str,
+    input_images: list[GeminiInputImage],
+) -> list[dict[str, object]]:
+    """当输入含 imageMetadata(BASE_IMAGE/MASK)时,构造原生 REST JSON contents。"""
+    wire_parts: list[dict[str, object]] = []
+    for item in input_images:
+        part: dict[str, object] = {
+            "inlineData": {
+                "mimeType": item.mime_type,
+                "data": base64.b64encode(item.data).decode("ascii"),
+            }
+        }
+        if item.reference_type:
+            part["imageMetadata"] = {"referenceType": item.reference_type}
+        wire_parts.append(part)
+    if prompt:
+        wire_parts.append({"text": prompt})
+    return [{"role": "user", "parts": wire_parts}]
 
 
 DEFAULT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com"
@@ -171,13 +256,160 @@ class GeminiImageAPI:
             )
         return genai.Client(api_key=self.api_key)
 
+    async def generate_outputs(
+        self,
+        *,
+        model: str,
+        prompt: str,
+        images: Optional[list[bytes]] = None,
+        input_images: Optional[list[GeminiInputImage]] = None,
+        aspect_ratio: Optional[str] = "1:1",
+        image_size: Optional[str] = "2K",
+        thinking_level: Optional[str] = None,
+        image_background: Optional[str] = None,
+        image_task: Optional[str] = None,
+        output_mime_type: Optional[str] = None,
+        response_modalities: Optional[list[str]] = None,
+        timeout_ms: Optional[int] = None,
+    ) -> list[GeminiGeneratedOutput]:
+        """调用 generate_content 并返回全部输出产物(多图层 / 多图放大 / SVG + 预览)。"""
+        from google.genai import types
+
+        from ...mappers.gemini_image import snap_gemini_aspect_ratio
+
+        client = self._build_client()
+        model = _canonical_image_model(model)
+        normalized_images = _normalize_input_images(images, input_images)
+        has_ref_metadata = any(item.reference_type for item in normalized_images)
+
+        task_key = (image_task or "").strip().lower()
+        task_wire = _IMAGE_TASK_TO_WIRE[task_key] if task_key in _IMAGE_TASK_TO_WIRE else None
+        bg_key = (image_background or "").strip().lower()
+        bg_wire = _IMAGE_BG_TO_WIRE[bg_key] if bg_key in _IMAGE_BG_TO_WIRE else None
+        mime_key = (output_mime_type or "").strip().lower()
+        mime_wire = _IMAGE_MIME_TO_WIRE[mime_key] if mime_key in _IMAGE_MIME_TO_WIRE else None
+
+        # Direct Upsampling 官方要求 image-only 输入且不得传 aspect_ratio
+        effective_prompt = "" if task_wire == "UPSCALE" else (prompt or "")
+        effective_ratio: str | None = None
+        if task_wire != "UPSCALE" and aspect_ratio is not None and aspect_ratio.strip():
+            effective_ratio = snap_gemini_aspect_ratio(aspect_ratio)
+
+        if normalized_images:
+            parts: list[types.Part] = []
+            if effective_prompt and not has_ref_metadata:
+                parts.append(types.Part.from_text(text=effective_prompt))
+            for item in normalized_images:
+                parts.append(types.Part.from_bytes(data=item.data, mime_type=item.mime_type))
+            if effective_prompt and has_ref_metadata:
+                parts.append(types.Part.from_text(text=effective_prompt))
+            contents: list[types.Content] | str = [types.Content(role="user", parts=parts)]
+        else:
+            contents = effective_prompt
+
+        modalities = list(response_modalities) if response_modalities else ["IMAGE"]
+        img_sizes = ", ".join(f"{len(item.data)}B" for item in normalized_images) or "无"
+        endpoint = self.custom_base_url if (self.custom_base_url and not self.is_vertex) else "官方"
+        logger.info(
+            f"[Gemini-Image] generate_content model={model} vertex={self.is_vertex} endpoint={endpoint} "
+            f"ratio={effective_ratio or '-'} size={image_size or '-'} thinking={thinking_level or '-'} "
+            f"bg={bg_wire or '-'} task={task_wire or '-'} mime={mime_wire or '-'} "
+            f"参考图={len(normalized_images)} 张"
+        )
+        logger.debug(
+            f"[Gemini-Image] 请求 prompt={effective_prompt[:120]!r} 参考图=[{img_sizes}] modalities={modalities}"
+        )
+
+        image_config = (
+            types.ImageConfig(aspect_ratio=effective_ratio, image_size=image_size)
+            if (effective_ratio or image_size)
+            else None
+        )
+        thinking_config: types.ThinkingConfig | None = None
+        if thinking_level:
+            parsed_level = _sdk_thinking_level(thinking_level)
+            if parsed_level is None:
+                logger.warning(f"[Gemini-Image] 忽略无法识别的 thinking_level={thinking_level!r}")
+            else:
+                thinking_config = types.ThinkingConfig(thinking_level=parsed_level)
+
+        extra_body: dict[str, object] = {}
+        gen_cfg_extra: dict[str, object] = {}
+        img_cfg_extra: dict[str, object] = {}
+        if bg_wire:
+            img_cfg_extra["background"] = bg_wire
+        if task_wire:
+            img_cfg_extra["task"] = task_wire
+        if img_cfg_extra:
+            gen_cfg_extra["imageConfig"] = img_cfg_extra
+        if mime_wire:
+            gen_cfg_extra["responseFormat"] = {"image": {"mimeType": mime_wire}}
+        if gen_cfg_extra:
+            extra_body["generationConfig"] = gen_cfg_extra
+        if has_ref_metadata:
+            extra_body["contents"] = _build_wire_contents_with_metadata(effective_prompt, normalized_images)
+
+        http_options = (
+            types.HttpOptions(extra_body=extra_body or None, timeout=timeout_ms)
+            if (extra_body or timeout_ms is not None)
+            else None
+        )
+        config = types.GenerateContentConfig(
+            response_modalities=modalities,
+            image_config=image_config,
+            thinking_config=thinking_config,
+            http_options=http_options,
+        )
+
+        from ....core.telemetry.wire_capture import set_vendor_raw, set_wire_audit
+
+        audit_images: list[dict[str, object]] = []
+        for item in normalized_images:
+            entry: dict[str, object] = {"mime_type": item.mime_type, "data": item.data}
+            if item.reference_type:
+                entry["reference_type"] = item.reference_type
+            audit_images.append(entry)
+        audit_request: dict[str, object] = {
+            "model": model,
+            "prompt": effective_prompt,
+            "aspect_ratio": effective_ratio,
+            "image_size": image_size,
+            "thinking_level": thinking_level,
+            "num_images": len(audit_images),
+            "images": audit_images,
+            "response_modalities": modalities,
+            "api": "generate_content",
+        }
+        if bg_wire:
+            audit_request["background"] = bg_wire
+        if task_wire:
+            audit_request["task"] = task_wire
+        if mime_wire:
+            audit_request["output_mime_type"] = mime_wire
+        set_wire_audit(prompt=effective_prompt, request=audit_request)
+
+        response = await client.aio.models.generate_content(
+            model=model,
+            contents=contents,
+            config=config,
+        )
+        set_vendor_raw(_gemini_vendor_payload(response))
+        logger.info(f"[Gemini-Image] 完成 model={model} {_summarize_generate(response)}")
+        logger.debug(f"[Gemini-Image] 原始响应: {_safe_dump(response)}")
+
+        outputs = await _extract_generate_outputs(response, include_text_svg=task_wire == "SVG_LAYERING")
+        if outputs:
+            return outputs
+        # 调用方认 finish_reason= / block_reason=，不要只留 parts=(空)。
+        raise RuntimeError(f"Gemini 响应未包含图片: {_missing_image_detail(response)}")
+
     async def generate(
         self,
         *,
         model: str,
         prompt: str,
         images: Optional[list[bytes]] = None,
-        aspect_ratio: str = "1:1",
+        aspect_ratio: Optional[str] = "1:1",
         image_size: Optional[str] = "2K",
         thinking_level: Optional[str] = None,
         background: bool = True,
@@ -192,88 +424,16 @@ class GeminiImageAPI:
         ``background`` / ``poll_*`` 仅兼容旧调用方,生图已改为单次
         ``generate_content``,不再创建 interaction。
         """
-        from google.genai import types
-
-        from ...image_process import image_mime_from_bytes
-
         _ = (background, poll_interval, max_wait)
-        client = self._build_client()
-        model = _canonical_image_model(model)
-
-        if images:
-            parts: list[Any] = [types.Part.from_text(text=prompt)]
-            for img in images:
-                parts.append(types.Part.from_bytes(data=img, mime_type=image_mime_from_bytes(img)))
-            contents: Any = [types.Content(role="user", parts=parts)]
-        else:
-            contents = prompt
-
-        img_sizes = ", ".join(f"{len(b)}B" for b in (images or [])) or "无"
-        endpoint = self.custom_base_url if (self.custom_base_url and not self.is_vertex) else "官方"
-        logger.info(
-            f"[Gemini-Image] generate_content model={model} vertex={self.is_vertex} endpoint={endpoint} "
-            f"ratio={aspect_ratio} size={image_size or '-'} thinking={thinking_level or '-'} "
-            f"参考图={len(images or [])} 张"
-        )
-        logger.debug(f"[Gemini-Image] 请求 prompt={prompt[:120]!r} 参考图=[{img_sizes}] modalities=['IMAGE']")
-
-        from ...mappers.gemini_image import snap_gemini_aspect_ratio
-
-        aspect_ratio = snap_gemini_aspect_ratio(aspect_ratio)
-        image_config_kw: dict[str, Any] = {"aspect_ratio": aspect_ratio}
-        if image_size:
-            image_config_kw["image_size"] = image_size
-        # 已安装的 google-genai 把尺寸写在 image_config。response_format
-        # 不在 GenerateContentConfig 上,AI Studio 路径也不会把它发出去。
-        config_kw: dict[str, Any] = {
-            "response_modalities": ["IMAGE"],
-            "image_config": types.ImageConfig(**image_config_kw),
-        }
-        if thinking_level:
-            parsed_level = _sdk_thinking_level(thinking_level)
-            if parsed_level is None:
-                logger.warning(f"[Gemini-Image] 忽略无法识别的 thinking_level={thinking_level!r}")
-            else:
-                config_kw["thinking_config"] = types.ThinkingConfig(thinking_level=parsed_level)
-        config = types.GenerateContentConfig(**config_kw)
-
-        from ....core.telemetry.wire_capture import set_vendor_raw, set_wire_audit
-
-        image_parts: list[dict[str, str | bytes]] = [
-            {"mime_type": image_mime_from_bytes(img), "data": img} for img in (images or [])
-        ]
-        set_wire_audit(
-            prompt=prompt,
-            request={
-                "model": model,
-                "prompt": prompt,
-                "aspect_ratio": aspect_ratio,
-                "image_size": image_size,
-                "thinking_level": thinking_level,
-                "num_images": len(image_parts),
-                "images": image_parts,
-                "response_modalities": ["IMAGE"],
-                "api": "generate_content",
-            },
-        )
-
-        response = await client.aio.models.generate_content(
+        outputs = await self.generate_outputs(
             model=model,
-            contents=contents,
-            config=config,
+            prompt=prompt,
+            images=images,
+            aspect_ratio=aspect_ratio,
+            image_size=image_size,
+            thinking_level=thinking_level,
         )
-        set_vendor_raw(_gemini_vendor_payload(response))
-        logger.info(f"[Gemini-Image] 完成 model={model} {_summarize_generate(response)}")
-        logger.debug(f"[Gemini-Image] 原始响应: {_safe_dump(response)}")
-
-        data, uri = _find_generate_image(response)
-        if data is not None:
-            return data
-        if uri:
-            logger.info(f"[Gemini-Image] 图片为外链,下载: {uri}")
-            return await _download(uri)
-        # 调用方认 finish_reason= / block_reason=，不要只留 parts=(空)。
-        raise RuntimeError(f"Gemini 响应未包含图片: {_missing_image_detail(response)}")
+        return outputs[0].data
 
     async def cancel_interaction(self, interaction_id: str) -> None:
         """取消 background interaction: ``POST .../interactions/{id}/cancel``。"""
@@ -357,7 +517,6 @@ class GeminiImageAPI:
         iid = str(getattr(interaction, "id", None) or "")
         status = str(getattr(interaction, "status", None) or "").lower()
         if status in _TERMINAL_STATUSES or (not status and _find_image(interaction)[0] is not None):
-            # 已有终态或同步带回图片
             if status not in _TERMINAL_STATUSES and _find_image(interaction)[0] is not None:
                 return interaction
             if status in _TERMINAL_STATUSES:
@@ -371,7 +530,6 @@ class GeminiImageAPI:
             status = str(getattr(interaction, "status", None) or "").lower()
             if status in _TERMINAL_STATUSES:
                 return interaction
-            # 无 status 但已有图(兼容)
             if _find_image(interaction)[0] is not None or _find_image(interaction)[1]:
                 return interaction
 
@@ -385,14 +543,12 @@ class GeminiImageAPI:
             try:
                 interaction = await client.aio.interactions.get(iid)
             except genai_errors.APIError as exc:
-                # 429/5xx/408 窗口内退避续轮;4xx 立即抛(参数类,轮询无意义)
                 delay = tolerance.next_delay(http_status=exc.code)
                 if delay is None:
                     raise
                 await asyncio.sleep(delay)
                 continue
             except (httpx.HTTPError, asyncio.TimeoutError, OSError):
-                # 传输类错误窗口内容忍;耗尽原样抛
                 delay = tolerance.next_delay(http_status=None)
                 if delay is None:
                     raise
@@ -431,9 +587,87 @@ def _iter_generate_parts(response: Any) -> list[Any]:
     return list(getattr(content, "parts", None) or []) if content is not None else []
 
 
+def _sniff_output_mime(data: bytes, declared: str | None) -> str:
+    if declared and declared.strip():
+        return declared.strip()
+    if data.lstrip()[:4].lower() == b"<svg" or b"<svg" in data[:256].lower():
+        return "image/svg+xml"
+    from ...image_process import image_mime_from_bytes
+
+    return image_mime_from_bytes(data)
+
+
+async def _collect_parts_outputs(parts: Sequence[object], *, include_text_svg: bool) -> list[GeminiGeneratedOutput]:
+    from ...mappers.gemini_image_media import extract_svg_from_text
+
+    outputs: list[GeminiGeneratedOutput] = []
+    has_svg = False
+
+    def _append_blob(blob: bytes, declared_mime: str | None) -> None:
+        nonlocal has_svg
+        mime = _sniff_output_mime(blob, declared_mime)
+        if "svg" in mime.lower():
+            has_svg = True
+        outputs.append(GeminiGeneratedOutput(data=blob, mime_type=mime))
+
+    for part in parts:
+        inline = getattr(part, "inline_data", None)
+        if inline is not None:
+            raw = getattr(inline, "data", None)
+            declared = getattr(inline, "mime_type", None)
+            declared_str = str(declared) if declared else None
+            if raw:
+                blob = raw if isinstance(raw, bytes) else base64.b64decode(raw)
+                _append_blob(blob, declared_str)
+                continue
+            uri = getattr(inline, "uri", None)
+            if uri:
+                logger.info(f"[Gemini-Image] 图片为外链,下载: {uri}")
+                _append_blob(await _download(str(uri)), declared_str)
+                continue
+        file_data = getattr(part, "file_data", None)
+        if file_data is not None:
+            uri = getattr(file_data, "file_uri", None) or getattr(file_data, "uri", None)
+            declared = getattr(file_data, "mime_type", None)
+            declared_str = str(declared) if declared else None
+            if uri:
+                logger.info(f"[Gemini-Image] 图片为外链,下载: {uri}")
+                _append_blob(await _download(str(uri)), declared_str)
+                continue
+
+    if include_text_svg and not has_svg:
+        for part in parts:
+            text = getattr(part, "text", None)
+            if isinstance(text, str) and "<svg" in text.lower():
+                svg_bytes = extract_svg_from_text(text)
+                if svg_bytes is not None:
+                    outputs.append(GeminiGeneratedOutput(data=svg_bytes, mime_type="image/svg+xml"))
+                    break
+    return outputs
+
+
+async def _extract_generate_outputs(
+    response: object,
+    *,
+    include_text_svg: bool = False,
+) -> list[GeminiGeneratedOutput]:
+    """提取正式输出产物,优先过滤掉 thinking 思考草图(part.thought=True)。"""
+    all_parts = _iter_generate_parts(response)
+    final_parts = [p for p in all_parts if not bool(getattr(p, "thought", False))]
+    outputs = await _collect_parts_outputs(final_parts, include_text_svg=include_text_svg)
+    if outputs:
+        return outputs
+    # 极端兜底:若所有媒体 part 都被上游标成 thought,则不过滤
+    if len(final_parts) != len(all_parts):
+        return await _collect_parts_outputs(all_parts, include_text_svg=include_text_svg)
+    return []
+
+
 def _find_generate_image(response: Any) -> tuple[Optional[bytes], Optional[str]]:
     """从 generate_content 响应里取第一张图(inline_data 或 file_data.uri)。"""
-    for part in _iter_generate_parts(response):
+    all_parts = _iter_generate_parts(response)
+    ordered = [p for p in all_parts if not bool(getattr(p, "thought", False))] or all_parts
+    for part in ordered:
         inline = getattr(part, "inline_data", None)
         if inline is not None:
             raw = getattr(inline, "data", None)
@@ -526,14 +760,15 @@ def _missing_image_detail(response: object) -> str:
 def _summarize_generate(response: Any) -> str:
     kinds: list[str] = []
     for part in _iter_generate_parts(response):
+        prefix = "thought:" if bool(getattr(part, "thought", False)) else ""
         if getattr(part, "inline_data", None) is not None:
-            kinds.append("inline_image")
+            kinds.append(f"{prefix}inline_image")
         elif getattr(part, "file_data", None) is not None:
-            kinds.append("file_image")
+            kinds.append(f"{prefix}file_image")
         elif getattr(part, "text", None):
-            kinds.append("text")
+            kinds.append(f"{prefix}text")
         else:
-            kinds.append("?")
+            kinds.append(f"{prefix}?")
     return "parts=[" + ", ".join(kinds) + "]" if kinds else "parts=(空)"
 
 
@@ -590,4 +825,9 @@ async def _download(url: str) -> bytes:
 
 gemini_image_api = GeminiImageAPI()
 
-__all__ = ["GeminiImageAPI", "gemini_image_api"]
+__all__ = [
+    "GeminiGeneratedOutput",
+    "GeminiImageAPI",
+    "GeminiInputImage",
+    "gemini_image_api",
+]

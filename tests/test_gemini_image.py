@@ -137,7 +137,7 @@ def test_mapper_snaps_8_5_before_generate(monkeypatch):
     import RH_ComfyUI.utils.mappers.gemini_image as gmapper
     from RH_ComfyUI.core.schema.request import TaskType, GenerationRequest
 
-    seen: list[str] = []
+    seen: list[str | None] = []
 
     class _FakeApi:
         async def generate(
@@ -146,7 +146,7 @@ def test_mapper_snaps_8_5_before_generate(monkeypatch):
             model: str,
             prompt: str,
             images: list[bytes] | None = None,
-            aspect_ratio: str = "1:1",
+            aspect_ratio: str | None = "1:1",
             image_size: str | None = "2K",
             thinking_level: str | None = None,
             background: bool = True,
@@ -416,7 +416,7 @@ def test_mapper_omits_image_size_for_first_gen(monkeypatch):
             model: str,
             prompt: str,
             images: Optional[list[bytes]] = None,
-            aspect_ratio: str = "1:1",
+            aspect_ratio: str | None = "1:1",
             image_size: Optional[str] = "2K",
             thinking_level: Optional[str] = None,
         ) -> bytes:
@@ -474,7 +474,7 @@ def test_mapper_sends_thinking_only_for_nano_banana_21():
             model: str,
             prompt: str,
             images: Optional[list[bytes]] = None,
-            aspect_ratio: str = "1:1",
+            aspect_ratio: str | None = "1:1",
             image_size: Optional[str] = "2K",
             thinking_level: Optional[str] = None,
         ) -> bytes:

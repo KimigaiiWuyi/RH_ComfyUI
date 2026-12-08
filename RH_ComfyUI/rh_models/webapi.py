@@ -188,6 +188,8 @@ async def estimate_model_cost(
     n: Optional[int] = None,
     layer_decomposition: Optional[bool] = None,
     layer_max_images: Optional[int] = None,
+    image_task: Optional[str] = None,
+    has_mask: Optional[bool] = None,
 ) -> dict[str, object]:
     """根据用户实时选择的参数,估算某模型消耗的积分。
 
@@ -228,6 +230,8 @@ async def estimate_model_cost(
         n=n,
         layer_decomposition=layer_decomposition,
         layer_max_images=layer_max_images,
+        image_task=image_task,
+        has_mask=has_mask,
     )
 
 

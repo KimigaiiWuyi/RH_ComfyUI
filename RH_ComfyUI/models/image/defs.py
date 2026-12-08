@@ -12,7 +12,14 @@ import asyncio
 from .qwen import QWEN_IMAGE_MODELS
 from .kling import KLING_IMAGE_MODELS
 from ..bridge import AdapterChannel, ImagePipelineModel
-from .overrides import GptImageFamilyModel, MiniMaxH3ImageModel, Seedream55ImageModel, Seedream5ProImageModel
+from .overrides import (
+    GeminiImageModel,
+    Banana3ImageModel,
+    GptImageFamilyModel,
+    MiniMaxH3ImageModel,
+    Seedream55ImageModel,
+    Seedream5ProImageModel,
+)
 from ...core.base.errors import ValidationError
 from ...utils.core.types import PortSpec, PortType, CapabilityManifest
 from ...core.schema.types import NodeOutput, ProgressCallback
@@ -870,7 +877,7 @@ class TxImageOutpaintDef(ImagePipelineModel):
         return await asyncio.to_thread(_apply_outpaint_intended_crop, output, request, self._read_pad)
 
 
-class Banana2Def(ImagePipelineModel):
+class Banana2Def(GeminiImageModel):
     """Nano Banana 2 — 走原生 Gemini generate_content(非 OpenAI 兼容网关)
 
     独立于 gpt-image-2,也独立于 banana2.1。唯一通道是 GeminiImageChannel。
@@ -946,38 +953,14 @@ class Banana2Def(ImagePipelineModel):
             ),
         )
 
-    def channel_bindings(self) -> list[ChannelBinding]:
-        from ...core.channels.registry import channel_registry
-        from ...utils.backends.fal.channel import fal_binding
-        from ...utils.backends.gemini_image.channel import GeminiImageChannel
-
-        bindings = [
-            ChannelBinding(
-                GeminiImageChannel(logical_model=self.name),
-                vendor_model=self.node.backend_model,
-            ),
-            fal_binding(self.name),
-        ]
-        bindings.extend(channel_registry.bindings_for(self.name))
-        return bindings
-
-    async def unavailable_reason(self) -> str:
-        notes: list[str] = []
-        for binding in self.channel_bindings():
-            if await binding.channel.check_available():
-                continue
-            notes.append(f"{binding.channel.name}: {await binding.channel.unavailable_reason()}")
-        if notes:
-            return f"{self.display_name} 无可用供应商({'; '.join(notes)})"
-        return f"{self.display_name} 无可用供应商:请配置 Gemini 或外部供应商插件"
-
     def estimate_cost(self, request: GenerationRequest) -> int:
         """动态计费:按输出分辨率分档计费(60 美元/1M tokens)。
 
         image_size 缺失 → 按 2K 档(默认值)估算。输入和思考 token 在成功后结算。
         """
-        image_size = request.params.get("image_size")
-        return estimate_nanobanana2_points(image_size)
+        image_size = request.params["image_size"] if "image_size" in request.params else None
+        text = image_size if isinstance(image_size, str) else None
+        return estimate_nanobanana2_points(text)
 
     def settle_cost(self, request: GenerationRequest, usage: dict) -> int | None:
         """按厂商 usage_metadata 分项实扣;没有 token 时维持预扣。"""
@@ -991,7 +974,7 @@ class Banana2Def(ImagePipelineModel):
         )
 
 
-class Banana21Def(ImagePipelineModel):
+class Banana21Def(GeminiImageModel):
     """Nano Banana 2.1 — 与 banana2 并存,上游与价格都不同
 
     目录名 banana2.1,上游 gemini-nano-banana-2.1。通道仍是 GeminiImageChannel,
@@ -1074,38 +1057,14 @@ class Banana21Def(ImagePipelineModel):
             ),
         )
 
-    def channel_bindings(self) -> list[ChannelBinding]:
-        from ...core.channels.registry import channel_registry
-        from ...utils.backends.fal.channel import fal_binding
-        from ...utils.backends.gemini_image.channel import GeminiImageChannel
-
-        bindings = [
-            ChannelBinding(
-                GeminiImageChannel(logical_model=self.name),
-                vendor_model=self.node.backend_model,
-            ),
-            fal_binding(self.name),
-        ]
-        bindings.extend(channel_registry.bindings_for(self.name))
-        return bindings
-
-    async def unavailable_reason(self) -> str:
-        notes: list[str] = []
-        for binding in self.channel_bindings():
-            if await binding.channel.check_available():
-                continue
-            notes.append(f"{binding.channel.name}: {await binding.channel.unavailable_reason()}")
-        if notes:
-            return f"{self.display_name} 无可用供应商({'; '.join(notes)})"
-        return f"{self.display_name} 无可用供应商:请配置 Gemini 或外部供应商插件"
-
     def estimate_cost(self, request: GenerationRequest) -> int:
         """动态计费:按输出分辨率分档(图片输出 30 美元/1M tokens)。
 
         image_size 缺失 → 按 1K 档(官方默认)估算。输入和思考 token 在成功后结算。
         """
-        image_size = request.params.get("image_size")
-        return estimate_nanobanana21_points(image_size)
+        image_size = request.params["image_size"] if "image_size" in request.params else None
+        text = image_size if isinstance(image_size, str) else None
+        return estimate_nanobanana21_points(text)
 
     def settle_cost(self, request: GenerationRequest, usage: dict) -> int | None:
         """按厂商 usage_metadata 分项实扣;没有 token 时维持预扣。"""
@@ -1119,12 +1078,15 @@ class Banana21Def(ImagePipelineModel):
         )
 
 
-class Banana2LiteDef(ImagePipelineModel):
+class Banana2LiteDef(GeminiImageModel):
     """Nano Banana 2 Lite — 与 banana2 / banana2.1 并存
 
     目录名 banana2.lite,上游 gemini-3.1-flash-lite-image。须在
     「启用的 Gemini 模型」单独勾选。只出 1K,思考档只有 minimal / high。
     """
+
+    unavailable_state = "暂不可用"
+    unavailable_hint = "请配置 Gemini,或由外部插件接入"
 
     def __init__(self) -> None:
         super().__init__(self.node_def())
@@ -1197,31 +1159,6 @@ class Banana2LiteDef(ImagePipelineModel):
             ),
         )
 
-    def channel_bindings(self) -> list[ChannelBinding]:
-        from ...core.channels.registry import channel_registry
-        from ...utils.backends.fal.channel import fal_binding
-        from ...utils.backends.gemini_image.channel import GeminiImageChannel
-
-        bindings = [
-            ChannelBinding(
-                GeminiImageChannel(logical_model=self.name),
-                vendor_model=self.node.backend_model,
-            ),
-            fal_binding(self.name),
-        ]
-        bindings.extend(channel_registry.bindings_for(self.name))
-        return bindings
-
-    async def unavailable_reason(self) -> str:
-        notes: list[str] = []
-        for binding in self.channel_bindings():
-            if await binding.channel.check_available():
-                continue
-            notes.append(f"{binding.channel.name}: {await binding.channel.unavailable_reason()}")
-        if notes:
-            return f"{self.display_name} 暂不可用({'; '.join(notes)})"
-        return f"{self.display_name} 暂不可用:请配置 Gemini,或由外部插件接入"
-
     def estimate_cost(self, request: GenerationRequest) -> int:
         """预扣按唯一的 1K 档。2K/4K 在校验阶段拒绝,估算也不另计价。"""
         image_size = request.params["image_size"] if "image_size" in request.params else None
@@ -1238,7 +1175,139 @@ class Banana2LiteDef(ImagePipelineModel):
         return (points, points)
 
 
-class Banana1Def(ImagePipelineModel):
+class Banana3Def(Banana3ImageModel):
+    """Nano Banana 3 — Google 新一代旗舰生图模型(gemini-nano-banana-3)
+
+    目录名 banana3,走原生 Gemini generate_content(v1beta 扩展字段)。
+    支持 1K/2K/4K/8K、14 档官方比例、原生 RGBA 透明图、3~6 层全图对齐图层拆分、
+    直接高清放大(2K/4K/8K)、分层矢量 SVG、以及硬遮罩精确区域编辑。
+    """
+
+    def __init__(self) -> None:
+        super().__init__(self.node_def())
+
+    @staticmethod
+    def node_def() -> NodeDef:
+        return NodeDef(
+            name="banana3",
+            display_name="Nano Banana 3",
+            task_type=TaskType("image"),
+            backend="gemini-image",
+            point_cost=24,
+            description="最高8K，原生透明/图层拆分/放大/精确编辑",
+            knowledge_content=(
+                "Nano Banana 3(gemini-nano-banana-3,原生 generate_content)是 Google 新一代全能生图与编辑模型。"
+                "\n"
+                "优势:1K/2K/4K/8K 最高 8K 输出、14 档官方宽高比、原生 RGBA 透明图(background=transparent)、"
+                "3~6 层全图注册图层拆分(layer_decomposition)、直接高清放大(image_task=upscale,2K/4K/8K)、"
+                "分层矢量 SVG(image_task=svg_layering)与硬遮罩精确区域编辑(params.edit_mask / mask_image)。"
+                "\n"
+                "参考图:0~14 张;图层拆分恰需 1 张;高清放大需 1~14 张(8K 放大要求输入 ≥2K)。"
+                "\n"
+                "计费:输入 $1.50/1M tokens(约 1120 tokens/图)、文本/思考 $7.50/1M tokens、"
+                "图片输出 $30/1M tokens(1K=24 / 2K=36 / 4K=80 / 8K=239 积分);成功后按厂商 usage_metadata 实扣差额结算。"
+                "\n"
+                "约束:transparent 背景必须配 png 输出;图层拆分与放大/硬遮罩互斥;放大不支持 1K。"
+                "\n"
+                "凭证:须在「启用的 Gemini 模型」勾选 banana3,与其它 Banana 共用 Gemini 配置(AI Studio / VertexAI)。"
+                "\n"
+            ),
+            requirements=["gemini_image_apikey"],
+            backend_model="gemini-nano-banana-3",
+            inputs={
+                "prompt": PortSpec(
+                    type=PortType.TEXT,
+                    required=False,  # 图层拆分与高清放大可留空;其余模式由 validate 判必填
+                    title="提示词",
+                    description="生成描述、编辑指令或图层拆分说明;图层拆分与高清放大时可留空",
+                ),
+                "images": PortSpec(
+                    type=PortType.LIST,
+                    min_items=0,
+                    max_items=14,
+                    item_type=PortType.IMAGE,
+                    title="参考图片",
+                    description="0 张=文生图;1~14 张=编辑/多图参考/批量放大;图层拆分恰需 1 张;硬遮罩最多 13 张",
+                ),
+                "ratio": PortSpec(
+                    type=PortType.ENUM,
+                    default="auto",
+                    values=["auto", *GEMINI_ASPECT_RATIOS, "8:5"],
+                    title="宽高比",
+                    description="auto 按输入图自动保持比例(文生图默认 1:1);官方 14 档,8:5 会吸附到最接近的官方比例",
+                ),
+                "image_size": PortSpec(
+                    type=PortType.ENUM,
+                    values=["1K", "2K", "4K", "8K"],
+                    title="分辨率档位",
+                    description="输出分辨率档位;未选时常规生成按官方默认 1K,高清放大按 2K(放大仅支持 2K/4K/8K)",
+                ),
+                "thinking_level": PortSpec(
+                    type=PortType.ENUM,
+                    default="medium",
+                    values=["minimal", "medium", "high"],
+                    title="思考深度",
+                    description="minimal 更快,medium 为官方默认,high 适合复杂构图与图层拆分",
+                ),
+                "background": PortSpec(
+                    type=PortType.ENUM,
+                    default="auto",
+                    values=["auto", "transparent", "opaque"],
+                    value_titles={"auto": "自动", "transparent": "透明", "opaque": "不透明"},
+                    title="背景",
+                    description="auto=自动;transparent=原生 RGBA 透明图(须配 png);opaque=强制不透明",
+                ),
+                "output_format": PortSpec(
+                    type=PortType.ENUM,
+                    default="png",
+                    values=["png", "jpeg"],
+                    title="输出格式",
+                    description="输出图片格式(png / jpeg;transparent 背景必须用 png)",
+                ),
+                "image_task": PortSpec(
+                    type=PortType.ENUM,
+                    default="generate",
+                    values=["generate", "upscale", "svg_layering"],
+                    value_titles={
+                        "generate": "常规生成/编辑",
+                        "upscale": "高清放大",
+                        "svg_layering": "矢量分层SVG",
+                    },
+                    title="任务模式",
+                    description=(
+                        "generate=常规生图/编辑;upscale=直接高清放大(2K/4K/8K);svg_layering=生成分层 SVG 与预览图"
+                    ),
+                ),
+                "layer_decomposition": PortSpec(
+                    type=PortType.BOOLEAN,
+                    default=False,
+                    title="图层拆分",
+                    description="开启后把单张输入图拆成 1 底图 + 多个全图对齐透明前景图层(3~6 层)",
+                ),
+                "layer_max_images": PortSpec(
+                    type=PortType.INTEGER,
+                    default=4,
+                    minimum=3,
+                    maximum=6,
+                    title="最大拆分图层数量",
+                    description="图层拆分目标图层数(含底图),3~6,默认 4;层数越多积分越高",
+                ),
+            },
+            outputs={
+                "image": PortSpec(
+                    type=PortType.OUTPUT_IMAGE,
+                    description="生成的图片(图层拆分为底图,SVG 模式为预览图)",
+                ),
+            },
+            capabilities=CapabilityManifest(
+                supported_tasks=["image"],
+                mode="sync",
+                priority=75,
+            ),
+        )
+
+
+class Banana1Def(GeminiImageModel):
     """Nano Banana 1 — 一代模型(gemini-2.5-flash-image),走同一条 Gemini 通道
 
     与 banana2 同构:唯一内置通道是 GeminiImageChannel(AI Studio / VertexAI 双模),
@@ -1301,31 +1370,6 @@ class Banana1Def(ImagePipelineModel):
                 priority=71,
             ),
         )
-
-    def channel_bindings(self) -> list[ChannelBinding]:
-        from ...core.channels.registry import channel_registry
-        from ...utils.backends.fal.channel import fal_binding
-        from ...utils.backends.gemini_image.channel import GeminiImageChannel
-
-        bindings = [
-            ChannelBinding(
-                GeminiImageChannel(logical_model=self.name),
-                vendor_model=self.node.backend_model,
-            ),
-            fal_binding(self.name),
-        ]
-        bindings.extend(channel_registry.bindings_for(self.name))
-        return bindings
-
-    async def unavailable_reason(self) -> str:
-        notes: list[str] = []
-        for binding in self.channel_bindings():
-            if await binding.channel.check_available():
-                continue
-            notes.append(f"{binding.channel.name}: {await binding.channel.unavailable_reason()}")
-        if notes:
-            return f"{self.display_name} 无可用供应商({'; '.join(notes)})"
-        return f"{self.display_name} 无可用供应商:请配置 Gemini 或外部供应商插件"
 
     def estimate_cost(self, request: GenerationRequest) -> int:
         """动态计费:一代模型无尺寸档位,固定 1290 tokens(30 美元/1M tokens)。"""
@@ -2596,6 +2640,7 @@ ALL_MODELS = [
     Banana2Def,
     Banana21Def,
     Banana2LiteDef,
+    Banana3Def,
     BananaProDef,
     CameraAngleDef,
     ImageMattingDef,

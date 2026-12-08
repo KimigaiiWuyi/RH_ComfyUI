@@ -477,6 +477,354 @@ class Seedream55ImageModel(ImagePipelineModel):
         return None
 
 
+class GeminiImageModel(ImagePipelineModel):
+    """原生 Gemini 生图家族基类(banana1 / banana2 / banana2.1 / banana2.lite / banana3)。
+
+    统一声明 GeminiImageChannel + 可选 fal 通道 + 外部插件注入通道及不可用原因聚合,
+    避免在各 Banana*Def 里重复写通道装配代码。
+    """
+
+    include_fal: bool = True
+    unavailable_state: str = "无可用供应商"
+    unavailable_hint: str = "请配置 Gemini 或外部供应商插件"
+
+    def channel_bindings(self) -> list[ChannelBinding]:
+        from ...utils.backends.gemini_image.channel import GeminiImageChannel
+
+        bindings: list[ChannelBinding] = [
+            ChannelBinding(
+                GeminiImageChannel(logical_model=self.name),
+                vendor_model=self.node.backend_model,
+            )
+        ]
+        if self.include_fal:
+            from ...utils.backends.fal.channel import fal_binding
+
+            bindings.append(fal_binding(self.name))
+        bindings.extend(channel_registry.bindings_for(self.name))
+        return bindings
+
+    async def unavailable_reason(self) -> str:
+        notes: list[str] = []
+        for binding in self.channel_bindings():
+            if await binding.channel.check_available():
+                continue
+            notes.append(f"{binding.channel.name}: {await binding.channel.unavailable_reason()}")
+        if notes:
+            return f"{self.display_name} {self.unavailable_state}({'; '.join(notes)})"
+        return f"{self.display_name} {self.unavailable_state}:{self.unavailable_hint}"
+
+
+class Banana3ImageModel(GeminiImageModel):
+    """Nano Banana 3 (gemini-nano-banana-3):8K / 原生 RGBA / 图层拆分 / 直接超分 / 分层 SVG / 硬遮罩。
+
+    - 校验零网络:按官方规范在本地拦截透明+JPEG、1K 放大、8K 放大输入不足 2K、
+      硬遮罩底图/PNG 尺寸及像素边界等无效组合,避免白扣积分。
+    - 保留输入图原字节(不走父类 JPEG 扁平化),确保 RGBA 透明参考图、超分原图与硬遮罩精度。
+    """
+
+    include_fal: bool = False
+
+    MAX_IMAGES: int = 14
+    LAYER_MIN_IMAGES: int = 3
+    LAYER_MAX_IMAGES: int = 6
+    TIERS: tuple[str, ...] = ("1K", "2K", "4K", "8K")
+    UPSCALE_TIERS: tuple[str, ...] = ("2K", "4K", "8K")
+    BACKGROUNDS: tuple[str, ...] = ("auto", "transparent", "opaque")
+    OUTPUT_FORMATS: tuple[str, ...] = ("png", "jpeg")
+    TASKS: tuple[str, ...] = ("generate", "upscale", "svg_layering")
+    THINKING_LEVELS: tuple[str, ...] = ("minimal", "medium", "high")
+
+    def __init__(self, node: NodeDef) -> None:
+        super().__init__(node)
+        self.card = ModelCard(
+            description=node.description or "Nano Banana 3(最高 8K / 透明图 / 图层拆分 / 高清放大 / 硬遮罩编辑)",
+            strengths=[
+                "支持 1K/2K/4K/8K 输出与 14 档官方宽高比",
+                "原生 RGBA 透明图(background=transparent)",
+                "全图注册图层拆分(3~6 层 RGBA)与硬遮罩精确区域编辑",
+                "支持直接高清放大(2K/4K/8K)与分层矢量 SVG",
+            ],
+            categories=["写实", "设计素材", "海报", "图层拆分", "局部精修", "高清放大"],
+            weaknesses=[
+                "transparent 背景必须配 png 输出",
+                "8K 放大要求输入图至少达到 2K(>2048 patches 或长边 ≥4096px)",
+            ],
+            sample_prompts=[
+                "赛博朋克风格的透明背景机械猫咪贴纸",
+                "把这张海报拆分为背景与独立前景图层",
+            ],
+            languages=["zh", "en"],
+            speed_hint="normal",
+        )
+
+    def validate(self, request: GenerationRequest) -> None:
+        from ...utils.mappers.gemini_image_media import has_hard_mask_intent, extract_hard_mask_spec
+
+        super().validate(request)
+        if request.video_refs or request.audio_refs:
+            raise ValidationError(f"{self.display_name} 是生图模型,不接受音视频参考素材")
+        if request.ordered_content:
+            for item in request.ordered_content:
+                if item.media is not None and item.media.kind != MediaKind.IMAGE:
+                    raise ValidationError(f"{self.display_name} 只接受图片素材,实际收到 {item.media.kind.value}")
+
+        n_img = _image_count(request)
+        if n_img > self.MAX_IMAGES:
+            raise ValidationError(f"{self.display_name} 最多 {self.MAX_IMAGES} 张参考图,当前 {n_img} 张")
+
+        params = request.params
+        layer_mode = _is_true_param(request, "layer_decomposition")
+        task = self._validate_enum_param(params, "image_task", self.TASKS, default="generate", lower=True)
+        background = self._validate_enum_param(params, "background", self.BACKGROUNDS, default="auto", lower=True)
+        raw_fmt = self._validate_enum_param(
+            params, "output_format", (*self.OUTPUT_FORMATS, "jpg"), default="png", lower=True
+        )
+        output_format = "jpeg" if raw_fmt == "jpg" else raw_fmt
+
+        size_raw = params["image_size"] if "image_size" in params else None
+        image_size: str | None = None
+        if size_raw is not None:
+            if not isinstance(size_raw, str):
+                raise ValidationError(f"{self.display_name} 的 image_size 须为字符串,实际收到 {size_raw!r}")
+            cleaned_sz = size_raw.strip().upper()
+            if cleaned_sz:
+                if cleaned_sz not in self.TIERS:
+                    raise ValidationError(
+                        f"{self.display_name} 的 image_size 仅支持 {'/'.join(self.TIERS)},实际 {size_raw!r}"
+                    )
+                image_size = cleaned_sz
+
+        if "thinking_level" in params and params["thinking_level"] is not None:
+            self._validate_enum_param(params, "thinking_level", self.THINKING_LEVELS, default="medium", lower=True)
+
+        layer_max_raw = params["layer_max_images"] if "layer_max_images" in params else None
+        layer_max = _opt_int(layer_max_raw)
+        if layer_max_raw is not None and layer_max is None:
+            raise ValidationError(f"{self.display_name} 的 layer_max_images 须为整数,实际收到 {layer_max_raw!r}")
+        if layer_max is not None and not (self.LAYER_MIN_IMAGES <= layer_max <= self.LAYER_MAX_IMAGES):
+            raise ValidationError(
+                f"{self.display_name} 的 layer_max_images 须在 "
+                f"[{self.LAYER_MIN_IMAGES}, {self.LAYER_MAX_IMAGES}] 内,实际 {layer_max}"
+            )
+
+        if background == "transparent" and output_format == "jpeg":
+            raise ValidationError(f"{self.display_name}: transparent 背景不能使用 jpeg,请改用 png")
+
+        mask_intent = has_hard_mask_intent(params)
+        hard_mask = extract_hard_mask_spec(params) if mask_intent else None
+
+        if layer_mode:
+            if task != "generate":
+                raise ValidationError(f"{self.display_name} 图层拆分不能与 image_task={task} 同时使用")
+            if mask_intent:
+                raise ValidationError(f"{self.display_name} 图层拆分不能与硬遮罩区域编辑同时使用")
+            if n_img != 1:
+                raise ValidationError(f"{self.display_name} 图层拆分只接受恰好 1 张输入图,当前 {n_img} 张")
+            if background != "auto":
+                raise ValidationError(f"{self.display_name} 图层拆分不支持 background={background}(请保持 auto)")
+            return
+
+        if task == "upscale":
+            self._validate_upscale(request, n_img=n_img, image_size=image_size, mask_intent=mask_intent)
+            return
+
+        if mask_intent:
+            self._validate_hard_mask(request, n_img=n_img, task=task, hard_mask=hard_mask)
+            return
+
+        if not (request.prompt or "").strip():
+            raise ValidationError(f"{self.display_name} 必须填写提示词")
+
+    def _validate_enum_param(
+        self,
+        params: Mapping[str, object],
+        key: str,
+        allowed: tuple[str, ...],
+        *,
+        default: str,
+        lower: bool,
+    ) -> str:
+        raw = params[key] if key in params else None
+        if raw is None:
+            return default
+        if not isinstance(raw, str):
+            raise ValidationError(f"{self.display_name} 的 {key} 须为字符串,实际收到 {raw!r}")
+        norm = raw.strip().lower() if lower else raw.strip()
+        if not norm:
+            return default
+        if norm not in allowed:
+            raise ValidationError(f"{self.display_name} 的 {key} 仅支持 {'/'.join(allowed)},实际 {raw!r}")
+        return norm
+
+    def _images_for_validation(self, request: GenerationRequest) -> list[bytes]:
+        if request.images:
+            return list(request.images)
+        from ...utils.core.media_labels import flatten_image_bytes_from_ordered_content
+
+        return flatten_image_bytes_from_ordered_content(list(request.ordered_content or []))
+
+    def _validate_upscale(
+        self,
+        request: GenerationRequest,
+        *,
+        n_img: int,
+        image_size: str | None,
+        mask_intent: bool,
+    ) -> None:
+        from ...utils.mappers.gemini_image_media import (
+            UPSCALE_MAX_EDGE,
+            UPSCALE_MIN_EDGE,
+            UPSCALE_MAX_RATIO,
+            UPSCALE_MIN_RATIO,
+            UPSCALE_MAX_PIXELS,
+            UPSCALE_8K_MIN_PATCHES,
+            UPSCALE_8K_MIN_LONG_EDGE,
+            count_32px_patches,
+            inspect_image_dimensions,
+        )
+
+        if mask_intent:
+            raise ValidationError(f"{self.display_name} 高清放大不能与硬遮罩区域编辑同时使用")
+        if n_img < 1:
+            raise ValidationError(f"{self.display_name} 高清放大至少需要 1 张输入图")
+        if image_size is not None and image_size not in self.UPSCALE_TIERS:
+            raise ValidationError(
+                f"{self.display_name} 高清放大仅支持 {'/'.join(self.UPSCALE_TIERS)} 档位,不支持 {image_size}"
+            )
+        for idx, img_bytes in enumerate(self._images_for_validation(request)):
+            dims = inspect_image_dimensions(img_bytes)
+            if dims is None:
+                continue
+            w, h = dims
+            if not (UPSCALE_MIN_EDGE <= w <= UPSCALE_MAX_EDGE and UPSCALE_MIN_EDGE <= h <= UPSCALE_MAX_EDGE):
+                raise ValidationError(
+                    f"{self.display_name} 高清放大输入图 #{idx + 1} 边长须在 "
+                    f"[{UPSCALE_MIN_EDGE}, {UPSCALE_MAX_EDGE}] 内,当前 {w}x{h}"
+                )
+            if w * h > UPSCALE_MAX_PIXELS:
+                raise ValidationError(f"{self.display_name} 高清放大输入图 #{idx + 1} 总像素超过 8K 上限({w}x{h})")
+            ratio = w / h
+            if ratio < UPSCALE_MIN_RATIO or ratio > UPSCALE_MAX_RATIO:
+                raise ValidationError(
+                    f"{self.display_name} 高清放大输入图 #{idx + 1} 宽高比须在 1:8~8:1 内,当前 {w}x{h}"
+                )
+            if image_size == "8K" and (
+                count_32px_patches(w, h) <= UPSCALE_8K_MIN_PATCHES and max(w, h) < UPSCALE_8K_MIN_LONG_EDGE
+            ):
+                raise ValidationError(
+                    f"{self.display_name} 8K 高清放大要求输入图分辨率至少达到 2K"
+                    f"(>2048 patches 或长边 ≥4096px),当前图 #{idx + 1} 为 {w}x{h};"
+                    "请先放大到 2K/4K 或改选 2K/4K 档位"
+                )
+
+    def _validate_hard_mask(
+        self,
+        request: GenerationRequest,
+        *,
+        n_img: int,
+        task: str,
+        hard_mask: object,
+    ) -> None:
+        from ...utils.mappers.gemini_image_media import (
+            HARD_MASK_MIN_EDGE,
+            HARD_MASK_MAX_RATIO,
+            HARD_MASK_MAX_PATCHES,
+            HardMaskSpec,
+            inspect_png_mask,
+            count_32px_patches,
+            inspect_image_dimensions,
+        )
+
+        if task != "generate":
+            raise ValidationError(f"{self.display_name} 硬遮罩区域编辑不能与 image_task={task} 同时使用")
+        if not isinstance(hard_mask, HardMaskSpec):
+            raise ValidationError(f"{self.display_name} 硬遮罩编辑缺少有效选区(regions)或遮罩图(mask_image)")
+        if n_img < 1:
+            raise ValidationError(f"{self.display_name} 硬遮罩编辑至少需要 1 张底图")
+        if n_img >= self.MAX_IMAGES:
+            raise ValidationError(
+                f"{self.display_name} 硬遮罩编辑最多 {self.MAX_IMAGES - 1} 张输入图"
+                f"(需为额外遮罩图保留 1 个上游图片输入位),当前 {n_img} 张"
+            )
+        if not (request.prompt or "").strip():
+            raise ValidationError(f"{self.display_name} 硬遮罩编辑必须填写提示词")
+        if hard_mask.base_image_index >= n_img:
+            raise ValidationError(
+                f"{self.display_name} 硬遮罩 base_image_index={hard_mask.base_image_index} 越界(共 {n_img} 张图)"
+            )
+        validation_images = self._images_for_validation(request)
+        if hard_mask.base_image_index >= len(validation_images):
+            return
+        base_dims = inspect_image_dimensions(validation_images[hard_mask.base_image_index])
+        if base_dims is None:
+            return
+        bw, bh = base_dims
+        if bw < HARD_MASK_MIN_EDGE or bh < HARD_MASK_MIN_EDGE:
+            raise ValidationError(f"{self.display_name} 硬遮罩底图宽高均须 ≥{HARD_MASK_MIN_EDGE}px,当前 {bw}x{bh}")
+        if count_32px_patches(bw, bh) > HARD_MASK_MAX_PATCHES:
+            raise ValidationError(
+                f"{self.display_name} 硬遮罩底图超过 2K 像素预算(≤{HARD_MASK_MAX_PATCHES} patches),当前 {bw}x{bh}"
+            )
+        if max(bw / bh, bh / bw) > HARD_MASK_MAX_RATIO:
+            raise ValidationError(f"{self.display_name} 硬遮罩底图宽高比不得超过 8:1,当前 {bw}x{bh}")
+        if hard_mask.mask_bytes is None:
+            return
+        mask_info = inspect_png_mask(hard_mask.mask_bytes)
+        if mask_info is None:
+            raise ValidationError(f"{self.display_name} 遮罩图无法解码,请提供无损 PNG")
+        (mw, mh), is_png, has_white = mask_info
+        if not is_png:
+            raise ValidationError(f"{self.display_name} 显式遮罩仅支持无损 PNG 格式")
+        if (mw, mh) != (bw, bh):
+            raise ValidationError(f"{self.display_name} 遮罩图尺寸 {mw}x{mh} 与底图 {bw}x{bh} 不一致")
+        if not has_white:
+            raise ValidationError(f"{self.display_name} 遮罩图不含白色编辑区(需至少 1 个像素 > 127)")
+
+    def normalize(self, request: GenerationRequest) -> GenerationRequest:
+        """保留原图无损 PNG/RGBA/EXIF 精度,不走基类强制 JPEG 铺灰扁平化。"""
+        from ...utils.core.media_labels import ensure_media_ref_labels
+
+        return ensure_media_ref_labels(request)
+
+    def estimate_cost(self, request: GenerationRequest) -> int:
+        """按 1K/2K/4K/8K + 输入图数 + 图层拆分/高清放大/硬遮罩模式动态预估积分。"""
+        from ...utils.mappers.gemini_image_media import extract_hard_mask_spec
+        from ...utils.mappers.nanobanana3_billing import estimate_nanobanana3_points
+
+        params = request.params
+        raw_size = params["image_size"] if "image_size" in params else None
+        image_size = raw_size if isinstance(raw_size, str) else None
+        raw_task = params["image_task"] if "image_task" in params else None
+        image_task = raw_task if isinstance(raw_task, str) else None
+        layer_max = _opt_int(params["layer_max_images"] if "layer_max_images" in params else None)
+        has_mask = extract_hard_mask_spec(params) is not None or _is_true_param(request, "has_mask")
+        return estimate_nanobanana3_points(
+            image_size,
+            num_input_images=_image_count(request),
+            layer_decomposition=_is_true_param(request, "layer_decomposition"),
+            layer_max_images=layer_max,
+            image_task=image_task,
+            has_mask=has_mask,
+        )
+
+    def settle_cost(self, request: GenerationRequest, usage: dict) -> Optional[int]:
+        """按厂商 usage_metadata 分项实扣;无法解析时维持预扣。"""
+        from ...utils.mappers.nanobanana3_billing import settle_nanobanana3_points
+
+        del request
+        return settle_nanobanana3_points(usage)
+
+    def point_range(self) -> tuple[int, int]:
+        """积分范围:最小 1K 文生(24) ~ 最大 14 图 8K 批量放大(3351)。"""
+        from ...utils.mappers.nanobanana3_billing import estimate_nanobanana3_points
+
+        return (
+            estimate_nanobanana3_points("1K"),
+            estimate_nanobanana3_points("8K", num_input_images=self.MAX_IMAGES, image_task="upscale"),
+        )
+
+
 def _image_count(request: GenerationRequest) -> int:
     """输入图张数:扁平 images 与 ordered_content 取大值。"""
     n_img = len(request.images)
@@ -533,4 +881,11 @@ def _opt_int(raw: object) -> Optional[int]:
     return None
 
 
-__all__ = ["Seedream5ProImageModel", "Seedream55ImageModel", "GptImageFamilyModel", "MiniMaxH3ImageModel"]
+__all__ = [
+    "Banana3ImageModel",
+    "GeminiImageModel",
+    "GptImageFamilyModel",
+    "MiniMaxH3ImageModel",
+    "Seedream55ImageModel",
+    "Seedream5ProImageModel",
+]

@@ -92,7 +92,7 @@ points             = (tokens * 21_000 + 999_999) // 1_000_000
 
 ### 15.2.2 图片 — 按 image_size 档位固定 token + 输入图数
 
-**代表模型**:`seedream5_pro`、`banana_pro`、`banana1`、`banana2`、`banana2.1`
+**代表模型**:`seedream5_pro`、`banana_pro`、`banana1`、`banana2`、`banana2.1`、`banana3`
 
 `banana2` 与 `banana2.1` **不是同一条曲线**,禁止合成一张价表:
 
@@ -100,6 +100,7 @@ points             = (tokens * 21_000 + 999_999) // 1_000_000
 |---|---|---|---|---|---|
 | banana2 | 60 | 6_000 | 512=747, 1K=1120, 2K=1680, 4K=2520 | 5 / 7 / 11 / 16 | 2K |
 | banana2.1 | 30 | 3_000 | 1K=1120, 2K=1680, 4K=3780 | 4 / 6 / 12 | 1K |
+| banana3 | 30 | 21_000 | 1K=1120, 2K=1680, 4K=3780, 8K=11340 | 24 / 36 / 80 / 239 | 常规 1K,upscale 2K |
 
 2.1 的 4K 用价格页 3780,不用 2 代的 2520。预扣只按输出档,不含输入和思考。
 banana2 / banana2.1 成功后做差额结算:输入(文本与图片同价)、
@@ -108,6 +109,12 @@ banana2.1 为 $1.50 / $30 / $7.50(输入 / 图片输出 / 文本与思考,每 1M
 原生回包读 `usage_metadata`;聚合网关读 `usage.rawUsage` 的 input/output tokens,
 没有输出明细时输出 token 按图片计。通道把任务 JSON 放进 `NodeOutput.raw` 或 `usage` 即可。
 解析不到 usage 时维持预扣。
+
+banana3 输入也计入预扣:每张参考/放大输入图按 1120 tokens × $1.50/1M 估算;
+硬遮罩额外 +1 张 mask 输入图。常规/SVG 按 1 张输出图预扣,layer_decomposition 按
+`layer_max_images` 张输出预扣,upscale 按 N 输入 = N 输出预扣。成功后统一按厂商
+`usage_metadata` 分项 settle:输入 $1.50/1M、图片输出 $30/1M、文本与思考 $7.50/1M;
+upscale 实出低于请求档(如 512px 请求 4K 实出 2K)会按实际 usage 退差。
 
 **公式**:
 

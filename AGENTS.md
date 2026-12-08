@@ -128,6 +128,7 @@ uv run basedpyright
 - 启动：`init_backends()` → `discover_builtin_models()` → `sync_openai_image_providers()` → 知识库 → 统计。
 - 加模型：`models/<模态>/defs.py` + `ALL_MODELS`；跨字段约束写 `overrides.py`。
 - 加供应商：`channel_bindings()` 或网页 `OpenAI_Image_Providers` + `rh 刷新供应商`。
+- 外部插件复用 Gemini mapper 接 banana3：客户端必须实现 `generate_outputs()` 并返回 `GeminiGeneratedOutput`；遮罩输入用 `GeminiInputImage.reference_type`。v1beta 扩展字段走 `HttpOptions.extra_body`，不要手拼 URL，也不要局部重写 `contents`（list 是整体替换）。详见 skill §12。
 - 配置每次调用再读。运行时在 `data/RH_ComfyUI/`，不进 git。
 - Web 页：`rh_webconsole/` 登记页面 + `web/` 放静态资源。页面挂在 Hub `/plugins`（插件配置界面）的按钮上，接口走 `PluginAPI(prefix="/api/RH_ComfyUI/...")`。看板只读，别在上面加写操作。
 

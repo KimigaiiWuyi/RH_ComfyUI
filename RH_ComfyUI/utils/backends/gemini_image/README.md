@@ -1,7 +1,7 @@
 # backends/gemini_image — Gemini 生图通道(google-genai SDK)
 
 **不是 Adapter**(不进 backend_registry)。`GeminiImageChannel` 是 banana1 /
-banana2 / banana2.1 / banana2.lite / banana_pro 共用的供应商通道,走官方 google-genai SDK 的
+banana2 / banana2.1 / banana2.lite / banana3 / banana_pro 共用的供应商通道,走官方 google-genai SDK 的
 `models.generate_content`,不手拼 REST/鉴权。不要用 Interactions:
 它会把模型改写成 `…-agent`,参考图会被 400 拒。
 
@@ -16,7 +16,7 @@ banana2 / banana2.1 / banana2.lite / banana_pro 共用的供应商通道,走官�
   控制台上传的服务账号 JSON(`Gemini_Image_SA_File`,保存为
   `data/RHComfyUI/gemini/vertex_sa.json`),忽略 api_key。留空走 ADC。
 - 模型 ID 两边相同(`gemini-3.1-flash-image` / `gemini-3-pro-image` /
-  `gemini-nano-banana-2.1` 等)。开关只换 Client,不改 `generate_content` 的 model。
+  `gemini-nano-banana-2.1` / `gemini-nano-banana-3` 等)。开关只换 Client,不改 `generate_content` 的 model。
 
 维护须知:
 - **通道内一切凭证守卫用 `is_configured()`,不要按 `api_key` 判**(Vertex 无 key);
@@ -26,5 +26,12 @@ banana2 / banana2.1 / banana2.lite / banana_pro 共用的供应商通道,走官�
   (Vertex 有自己的端点体系,套上去会打歪);
 - 新请求从 `generate_content` 的 `candidates[0].content.parts[].inline_data` 取图;
   旧 interaction 续跑仍走 `_find_image`(outputs / steps);
+- Nano Banana 3 仍走 `generate_content`。`background` / `task` / `responseFormat` /
+  `imageMetadata` 是 SDK 类型尚未覆盖的 v1beta 扩展,经 `HttpOptions.extra_body`
+  递归合入;带遮罩元数据时会完整重写 `contents`,不要只追加局部 part。
+  多产物统一由 `generate_outputs()` 返回 `GeminiGeneratedOutput`,mapper 负责图层、
+  SVG 与多图命名;Pillow 处理必须 `asyncio.to_thread`。外部插件若复用
+  `gemini_flash_image_mapper` 接 banana3,客户端必须实现 `generate_outputs()`;
+  否则直接 TypeError,禁止静默退化成普通单图而丢掉 upscale/SVG/遮罩参数。
 - 详细文档见 `.agents/skills/rh-comfyui-development/references/12-provider-channels-and-gemini.md`;
 - 测试:`tests/test_gemini_image.py`。

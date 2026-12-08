@@ -122,6 +122,8 @@ def test_estimate_params_normalized():
         "n": None,
         "layer_decomposition": None,
         "layer_max_images": None,
+        "image_task": None,
+        "has_mask": None,
     }
 
 
@@ -141,6 +143,8 @@ def test_estimate_partial_params():
         "n": None,
         "layer_decomposition": None,
         "layer_max_images": None,
+        "image_task": None,
+        "has_mask": None,
     }
     r_default = asyncio.run(estimate_model_points("gpt-image-2"))
     assert r["point_cost"] > r_default["point_cost"]
@@ -164,3 +168,24 @@ def test_estimate_seedream55_layer_params():
     assert on30["point_cost"] == 5 + 30 * 23
     assert on5["params"]["layer_decomposition"] is True
     assert on5["params"]["layer_max_images"] == 5
+
+
+def test_estimate_banana3_modes():
+    """banana3 的 image_size/image_task/layer_decomposition/has_mask 透传估算。"""
+    base_1k = asyncio.run(estimate_model_points("banana3", image_size="1K"))
+    base_8k = asyncio.run(estimate_model_points("banana3", image_size="8K"))
+    masked = asyncio.run(estimate_model_points("banana3", image_size="1K", num_input_images=1, has_mask=True))
+    layers = asyncio.run(
+        estimate_model_points(
+            "banana3", image_size="2K", num_input_images=1, layer_decomposition=True, layer_max_images=5
+        )
+    )
+    upscale = asyncio.run(estimate_model_points("banana3", image_size="4K", num_input_images=2, image_task="upscale"))
+
+    assert base_1k["point_cost"] == 24
+    assert base_8k["point_cost"] == 239
+    assert masked["point_cost"] == 26
+    assert layers["point_cost"] == 178
+    assert upscale["point_cost"] == 162
+    assert upscale["params"]["image_task"] == "upscale"
+    assert masked["params"]["has_mask"] is True

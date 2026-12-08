@@ -127,6 +127,12 @@
 | `generate_audio` | bool | Seedance 1.5 Pro 等 | `params["generate_audio"]` |
 | `num_input_images` | int | 按图计费的图片模型 | 占位 `images=[b""] * N` |
 | `num_video_refs` | int | 按视频计费的视频模型 | 占位 `video_refs=[object()] * N` |
+| `input_video_duration` | float | Seedance 输入视频时长计费 | `params["input_video_duration"]` |
+| `n` | int | 支持多张输出的模型 | `params["n"]` |
+| `layer_decomposition` | bool | Seedream 5.5 / banana3 图层拆分 | `params["layer_decomposition"]` |
+| `layer_max_images` | int | 图层拆分目标层数 | `params["layer_max_images"]` |
+| `image_task` | str | banana3(`generate` / `upscale` / `svg_layering`) | `params["image_task"]` |
+| `has_mask` | bool | banana3 硬遮罩估价 | `params["has_mask"]` |
 
 **没有** `channel` 参数:估价与通道无关,不要把钉扎名塞进 estimate Query。
 
@@ -146,7 +152,13 @@
     "duration": null,
     "generate_audio": null,
     "num_input_images": 3,
-    "num_video_refs": 0
+    "num_video_refs": 0,
+    "input_video_duration": null,
+    "n": null,
+    "layer_decomposition": null,
+    "layer_max_images": null,
+    "image_task": null,
+    "has_mask": null
   }
 }
 ```

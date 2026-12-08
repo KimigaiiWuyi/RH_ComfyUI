@@ -713,6 +713,8 @@ async def estimate_model_points(
     n: Optional[int] = None,
     layer_decomposition: Optional[bool] = None,
     layer_max_images: Optional[int] = None,
+    image_task: Optional[str] = None,
+    has_mask: Optional[bool] = None,
 ) -> dict[str, Any]:
     """根据用户实时选择的参数,估算某模型消耗的积分。
 
@@ -783,6 +785,8 @@ async def estimate_model_points(
                 n=n,
                 layer_decomposition=layer_decomposition,
                 layer_max_images=layer_max_images,
+                image_task=image_task,
+                has_mask=has_mask,
             ),
         }
 
@@ -805,6 +809,10 @@ async def estimate_model_points(
         params["layer_decomposition"] = layer_decomposition
     if layer_max_images is not None:
         params["layer_max_images"] = layer_max_images
+    if image_task is not None:
+        params["image_task"] = image_task
+    if has_mask is not None:
+        params["has_mask"] = has_mask
 
     # 占位:estimate_cost 只调 len() 不读内容,避免下载真实媒体
     placeholder_images = [b""] * max(num_input_images, 0) if num_input_images > 0 else []
@@ -846,6 +854,8 @@ async def estimate_model_points(
                 n=n,
                 layer_decomposition=layer_decomposition,
                 layer_max_images=layer_max_images,
+                image_task=image_task,
+                has_mask=has_mask,
             ),
         }
 
@@ -875,6 +885,8 @@ async def estimate_model_points(
             n=n,
             layer_decomposition=layer_decomposition,
             layer_max_images=layer_max_images,
+            image_task=image_task,
+            has_mask=has_mask,
         ),
     }
 
@@ -893,6 +905,8 @@ def _build_echo_params(
     n: Optional[int] = None,
     layer_decomposition: Optional[bool] = None,
     layer_max_images: Optional[int] = None,
+    image_task: Optional[str] = None,
+    has_mask: Optional[bool] = None,
 ) -> dict[str, Any]:
     """构造 estimate 返回值里的 params echo 字典,所有路径共用避免漂移。"""
     return {
@@ -908,6 +922,8 @@ def _build_echo_params(
         "n": n,
         "layer_decomposition": layer_decomposition,
         "layer_max_images": layer_max_images,
+        "image_task": image_task,
+        "has_mask": has_mask,
     }
 
 

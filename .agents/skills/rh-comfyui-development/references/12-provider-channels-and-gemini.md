@@ -65,7 +65,7 @@ Gemini 已**不是** Adapter(不在 `backend_registry` 里)。
   全局一条,改完即生效)。
 - **Dry-Run** 只有 `PLUGIN_CONFIG.Dry_Run` 一把开关,开启后 `run()` 拦截全部模型。
 
-## 3. Gemini 生图(banana2 与 banana2.1 并存,价格不同)
+## 3. Gemini 生图(banana 家族并存,价格不同)
 
 - **走官方 `google-genai` SDK 的 `client.aio.models.generate_content`**,不要手拼
   REST/URL/鉴权,也**不要**走 `interactions.create`。Interactions 会把生图 ID
@@ -81,10 +81,19 @@ Gemini 已**不是** Adapter(不在 `backend_registry` 里)。
     思考档 `thinking_config.thinking_level`(`minimal` / `medium` 默认 / `high`),
     **不改变积分**。比例用官方全景表,产品面另留 8:5(mapper 折成 3:2)。
     价格 30 美元/1M → 4/6/12 积分。4K token 用价格页 **3780**,不是 2 代的 2520。
+  - `banana3`:vendor `gemini-nano-banana-3`。尺寸 1K/2K/4K/8K;常规生成缺省 1K,
+    直接超分缺省 2K。独有 `image_task`(`generate` / `upscale` / `svg_layering`)、
+    `background`、`output_format`、`layer_decomposition` / `layer_max_images` 与
+    API 侧硬遮罩参数。只挂 Gemini 原生通道,不挂 fal。
   - `banana_pro` 的 Gemini 通道:vendor `gemini-3-pro-image`。gpt-image-2 通道仍是
     `nano-banana-2-2k`,不随 Vertex 开关变化。
-- 已安装 SDK 的 `GenerateContentConfig` 没有 `response_format`,不要改去发那个字段。
-  思考档只在 vendor id 含 `nano-banana-2.1` 时发送。
+- 已安装 SDK 的 `GenerateContentConfig` 类型尚未覆盖 Nano Banana 3 的 v1beta 扩展。
+  这些字段通过 `HttpOptions.extra_body` 合并:`generationConfig.imageConfig.background/task`、
+  `generationConfig.responseFormat.image.mimeType`、图片 part 的 `imageMetadata.referenceType`。
+  `extra_body` 对 list 是整体替换;硬遮罩重写 `contents` 时必须包含全部图片与文本 part。
+  外部插件复用 mapper 接 banana3 时必须实现 `generate_outputs()`;单输出客户端会 TypeError,
+  不允许静默丢掉透明/upscale/SVG/硬遮罩参数。
+  思考档只在 vendor id 含 `nano-banana-2.1` / `nano-banana-3` 时发送(upscale 不发)。
 - **双模互斥(SDK 硬约束)**:`Client(vertexai=True, project=…, api_key=…)` 会抛
   "Project/location and API key are mutually exclusive"。故用**显式开关**
   `Gemini_Image_Use_Vertex`:
@@ -115,7 +124,7 @@ Gemini 已**不是** Adapter(不在 `backend_registry` 里)。
   （`Gemini finish_reason=CODE`）。策略/安全/版权类 `retryable=False`，
   不再改写成「请稍后重试」。调用方错误映射认这个记号。
 - **`Gemini_Enabled_Models`**:与 MiniMax 同构的 GsListStrConfig。banana1 / banana2 /
-  banana2.1 / banana_pro 的 Gemini 通道仅在列表勾选后才 `check_available`。
+  banana2.1 / banana2.lite / banana3 / banana_pro 的 Gemini 通道仅在列表勾选后才 `check_available`。
   已保存的旧列表不会自动勾上 `banana2.1`。banana_pro 的
   gpt-image-2 / 外部通道不受此列表影响。
 - **`MiniMax_Enabled_Models` / `DashScope_Enabled_Models` 同理**:只关官方通道,
@@ -125,8 +134,11 @@ Gemini 已**不是** Adapter(不在 `backend_registry` 里)。
   `channel_bindings()` 只挂 `GeminiImageChannel`;请求 **不经过** gpt-image-2
   (OpenAI 兼容)后端。日志里 `[GPT-Image2]` 是**后端名**不是模型名。
 - **schema 不用宽高**。catalog 档位进 `params`(见 [§6.6](./06-entry-points.md))。
-  banana2 只有 `ratio` + `image_size`。`thinking_level` 只在 banana2.1。
-  2.1 宽高比含 1:4、4:1、1:8、8:1、4:5、5:4;产品面 8:5 由 mapper 折成 3:2。
+  banana2 只有 `ratio` + `image_size`;`thinking_level` 在 banana2.1 / banana3。
+  2.1/3 宽高比含 1:4、4:1、1:8、8:1、4:5、5:4;产品面 8:5 由 mapper 折成最接近官方比例。
+  banana3 的 `image_size` **不声明静态 default**:常规生成缺省 1K,upscale 缺省 2K,
+  静态默认值无法表达这个条件分支。硬遮罩最多 13 张用户输入图,需给服务端插入的
+  mask 保留第 14 个上游图片输入位;底图宽高均 ≥512、≤2K patch 预算、宽高比 ≤8:1。
 
 ## 4. input_schema 必须与模型能力一致(agent / 调用方据此判参数)
 

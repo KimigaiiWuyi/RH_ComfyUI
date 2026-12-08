@@ -10,7 +10,7 @@ point_cost 仅作兜底,实际计费以本模块为准。
 
 from __future__ import annotations
 
-# ── 计费常量 ──
+from .nanobanana_billing import ceil_million_points
 
 # 30 美元 / 1M tokens,1 美元 ≈ ¥7 = 700 积分 → 30 * 700 = 21_000 积分 / 1M tokens
 POINTS_PER_MILLION_TOKENS: int = 21_000
@@ -20,19 +20,12 @@ OUTPUT_TOKENS: int = 1290
 
 
 def calculate_output_points() -> int:
-    """计算单张输出图片的积分(分),向上取整。
-
-    一代模型无尺寸档位,固定 1290 tokens。
-    """
-    points = (OUTPUT_TOKENS * POINTS_PER_MILLION_TOKENS + 999_999) // 1_000_000
-    return max(points, 1)
+    """计算单张输出图片的积分(分),向上取整。"""
+    return ceil_million_points(OUTPUT_TOKENS * POINTS_PER_MILLION_TOKENS)
 
 
 def estimate_nanobanana1_points() -> int:
-    """估算积分(供 estimate_cost 调用)。
-
-    一代模型无尺寸档位,返回固定值。
-    """
+    """估算积分(供 estimate_cost 调用)。"""
     return calculate_output_points()
 
 

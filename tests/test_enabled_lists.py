@@ -85,6 +85,7 @@ def test_gemini_enabled_list_keeps_banana2_and_21():
         "banana2",
         "banana2.1",
         "banana2.lite",
+        "banana3",
         "banana_pro",
         "gemini_tts",
         "gemini_omni12",
@@ -97,7 +98,7 @@ def test_gemini_enabled_list_keeps_banana2_and_21():
     real_name = models.template["model_real_name"]
     assert isinstance(real_name, GsStrConfig)
     names = real_name.options
-    assert "banana2" in names and "banana2.1" in names and "banana2.lite" in names
+    assert "banana2" in names and "banana2.1" in names and "banana2.lite" in names and "banana3" in names
 
 
 def test_fish_enabled_list_is_upstream_tiers():
