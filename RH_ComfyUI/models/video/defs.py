@@ -14,6 +14,7 @@ from .kling import KLING_VIDEO_MODELS
 from .overrides import (
     Wan22VideoModel,
     Wan30VideoModel,
+    HappyWanVideoModel,
     SeedanceVideoModel,
     MiniMaxH3VideoModel,
     GeminiOmniVideoModel,
@@ -32,6 +33,7 @@ from ...core.channels.channel import ChannelBinding
 from ...utils.mappers.extra_billing import estimate_wan22_points
 from ...utils.mappers.wan30_billing import estimate_wan30_points
 from ...utils.backends.seedance.draft import is_draft_flag, draft_task_id_from_request
+from ...utils.mappers.happywan_billing import settle_happywan_points, estimate_happywan_points
 from ...utils.mappers.seedance_billing import (
     resolution_from_usage,
     settle_seedance2_points,
@@ -1856,6 +1858,235 @@ class GeminiOmni12Def(GeminiOmniVideoModel):
         )
 
 
+class HappyWanDef(HappyWanVideoModel):
+    """HappyWan — 阿里云百炼新一代全能视频生成模型(2~45 秒 / 70 路多模态 / 编辑 / 续写)。
+
+    官方直连仅支持业务空间专属域名({WorkspaceId}.{region}.maas.aliyuncs.com);
+    同时支持 fal(alibaba/happy-wan/*)与外部插件渠道正交绑定。
+    """
+
+    def __init__(self) -> None:
+        super().__init__(self.node_def())
+
+    @staticmethod
+    def node_def() -> NodeDef:
+        return NodeDef(
+            name="happywan",
+            display_name="HappyWan",
+            task_type=TaskType("video"),
+            backend="happywan",
+            # 静态兜底: 1080p × 5s = 600 积分
+            point_cost=600,
+            description="最长 45 秒,全能参考/视频编辑/视频续写",
+            knowledge_content=(
+                "阿里云百炼 HappyWan 统一视频生成模型(Model ID: happywan)。"
+                "\n"
+                "支持文生、首帧/尾帧/首尾帧图生、多模态全能参考(图/视频/音频合计≤70)、视频编辑与视频续写。"
+                "\n"
+                "提示词最长 25000 字符;多模态参考可在提示词中用 图1 / 视频1 / 音频1 引用素材。"
+                "\n"
+                "分辨率 480p / 720p / 1080p(默认 1080p);时长 2~45 秒整数或 -1(智能时长);"
+                "宽高比 adaptive(默认)/ 21:9 / 16:9 / 4:3 / 1:1 / 3:4 / 9:16。"
+                "\n"
+                "任务模式(task_mode):"
+                "\n"
+                "  - auto(默认):按输入自动 文生 / 图生 / 首尾帧 / 全能参考"
+                "\n"
+                "  - edit:视频编辑(须提供参考视频;强制 ratio=adaptive, duration=-1)"
+                "\n"
+                "  - extend:视频续写(须提供参考视频;仅接受视频素材;强制 ratio=adaptive)"
+                "\n"
+                "约束:首帧/尾帧/首尾帧与参考音视频互斥;单段与总计参考视频/音频均须 ≤45 秒。"
+                "\n"
+                "计费:按输出分辨率 × (输入视频时长 + 输出视频时长) 计费:"
+                "480p 30积分/s, 720p 60积分/s, 1080p 120积分/s;开关声音同价;成功后按上游实际时长结算。"
+                "\n"
+                "官方直连须配置业务空间专属域名 DashScope_Workspace_BaseURL"
+                "(https://{WorkspaceId}.{region}.maas.aliyuncs.com/api/v1),不支持 dashscope.aliyuncs.com。"
+                "\n"
+            ),
+            requirements=["happyhorse_apikey"],
+            backend_model="happywan",
+            backend_models={"dashscope": "happywan"},
+            mode="declarative",
+            inputs={
+                "prompt": PortSpec(
+                    type=PortType.TEXT,
+                    required=False,
+                    title="提示词",
+                    description=(
+                        "视频描述(最长 25000 字符;文生必填,有素材时可选)。"
+                        "全能参考可用「图1」「视频1」「音频1」(或「图片1」)引用下方素材。"
+                    ),
+                ),
+                "images": PortSpec(
+                    type=PortType.LIST,
+                    min_items=0,
+                    max_items=50,
+                    item_type=PortType.IMAGE,
+                    title="参考图片",
+                    description="参考图片(最多 50 张):0 张=文生 / 1 张=首帧或尾帧 / 2 张=首尾帧 / ≥3 张=全能参考",
+                ),
+                "video_refs": PortSpec(
+                    type=PortType.LIST,
+                    max_items=10,
+                    item_type=PortType.VIDEO,
+                    title="参考视频",
+                    description="参考视频(最多 10 段,单段 2~45 秒,总时长 ≤45 秒);编辑与续写必需,与首尾帧互斥",
+                ),
+                "audio_refs": PortSpec(
+                    type=PortType.LIST,
+                    max_items=10,
+                    item_type=PortType.AUDIO,
+                    title="参考音频",
+                    description="参考音频(最多 10 段,单段 2~45 秒,总时长 ≤45 秒,wav/mp3);与首尾帧及视频续写互斥",
+                ),
+                "task_mode": PortSpec(
+                    type=PortType.ENUM,
+                    default="auto",
+                    values=["auto", "edit", "extend"],
+                    title="任务模式",
+                    description=(
+                        "任务形态:\n"
+                        "  - auto: 按输入自动 文生/图生/首尾帧/全能参考\n"
+                        "  - edit: 视频编辑(需参考视频;强制 ratio=adaptive,时长自动归一化为 -1)\n"
+                        "  - extend: 视频续写(需参考视频;仅接受视频素材;强制 ratio=adaptive)"
+                    ),
+                ),
+                "frame_mode": PortSpec(
+                    type=PortType.ENUM,
+                    default="auto",
+                    values=["auto", "first_frame", "last_frame", "first_last", "reference"],
+                    title="图片角色",
+                    description=(
+                        "图片角色:\n"
+                        "  - auto: 1 张=首帧,2 张=首尾帧,≥3 张=全能参考\n"
+                        "  - first_frame: 仅首帧图生\n"
+                        "  - last_frame: 仅尾帧图生\n"
+                        "  - first_last: 强制首尾帧\n"
+                        "  - reference: 全部图片仅作参考"
+                    ),
+                ),
+                "ratio": PortSpec(
+                    type=PortType.ENUM,
+                    default="adaptive",
+                    values=["adaptive", "21:9", "16:9", "4:3", "1:1", "3:4", "9:16"],
+                    title="宽高比",
+                    description="视频宽高比,默认 adaptive;视频编辑与视频续写必须使用 adaptive",
+                ),
+                "resolution": PortSpec(
+                    type=PortType.ENUM,
+                    default="1080p",
+                    values=["480p", "720p", "1080p"],
+                    title="分辨率",
+                    description="输出分辨率:480p(0.3元/s) / 720p(0.6元/s) / 1080p(1.2元/s)",
+                ),
+                "duration": PortSpec(
+                    type=PortType.INTEGER,
+                    default=5,
+                    minimum=-1,
+                    maximum=45,
+                    title="时长",
+                    description="输出时长(秒):2~45 整数,或 -1 表示智能时长(视频编辑自动归一化为 -1)",
+                ),
+                "generate_audio": PortSpec(
+                    type=PortType.BOOLEAN,
+                    default=True,
+                    title="同步音频",
+                    description="是否生成原生同步音频(开关同价)",
+                ),
+                "return_last_frame": PortSpec(
+                    type=PortType.BOOLEAN,
+                    default=False,
+                    title="返回尾帧",
+                    description="是否同时返回生成视频的最后一帧图像(JPEG)",
+                ),
+                "output_format": PortSpec(
+                    type=PortType.ENUM,
+                    default="mp4",
+                    values=["mp4", "mov"],
+                    title="输出格式",
+                    description="输出视频封装格式:mp4(默认)或 mov",
+                ),
+                "watermark": PortSpec(
+                    type=PortType.BOOLEAN,
+                    default=False,
+                    title="水印",
+                    description="是否添加 AI 生成标识水印",
+                ),
+            },
+            outputs={
+                "video": PortSpec(type=PortType.OUTPUT_VIDEO, description="生成的视频(MP4/MOV,24fps)"),
+                "last_frame": PortSpec(
+                    type=PortType.OUTPUT_IMAGE,
+                    description="视频尾帧图(仅 return_last_frame=true 时返回)",
+                ),
+            },
+            capabilities=CapabilityManifest(
+                supported_tasks=["video"],
+                mode="async_poll",
+                priority=90,
+            ),
+        )
+
+    def estimate_cost(self, request: GenerationRequest) -> int:
+        """动态计费:按输出分辨率 × (输入视频时长 + 输出时长)。"""
+        params = request.params if isinstance(request.params, dict) else {}
+        resolution = "1080p"
+        if "resolution" in params and isinstance(params["resolution"], str) and params["resolution"].strip():
+            resolution = params["resolution"]
+        elif isinstance(request.resolution, str) and request.resolution.strip():
+            resolution = request.resolution
+
+        raw_dur: object = request.duration
+        if raw_dur is None:
+            raw_dur = params["duration"] if "duration" in params else 5
+        if isinstance(raw_dur, (int, float)) and not isinstance(raw_dur, bool):
+            duration_f: float | None = float(raw_dur)
+        elif isinstance(raw_dur, str) and raw_dur.strip().lstrip("-").isdigit():
+            duration_f = float(int(raw_dur.strip()))
+        else:
+            duration_f = 5.0
+
+        task_mode = ""
+        if "task_mode" in params and isinstance(params["task_mode"], str):
+            task_mode = params["task_mode"]
+
+        return estimate_happywan_points(
+            resolution,
+            duration_f,
+            video_refs=request.video_refs,
+            input_video_duration=input_video_duration_from_params(params),
+            task_mode=task_mode,
+        )
+
+    def settle_cost(self, request: GenerationRequest, usage: dict[str, Any]) -> Optional[int]:
+        params = request.params if isinstance(request.params, dict) else {}
+        fallback_res = "1080p"
+        if "resolution" in params and isinstance(params["resolution"], str) and params["resolution"].strip():
+            fallback_res = params["resolution"]
+        elif isinstance(request.resolution, str) and request.resolution.strip():
+            fallback_res = request.resolution
+        return settle_happywan_points(
+            usage,
+            fallback_res,
+            video_refs=request.video_refs,
+            input_video_duration=input_video_duration_from_params(params),
+        )
+
+    def point_range(self) -> tuple[int, int]:
+        """最小(北京/全球 480p × 2s = 60) ~ 最大(新加坡 1080p × 90s = 13490)。"""
+        return (
+            estimate_happywan_points("480p", 2, base_url="https://ws.cn-beijing.maas.aliyuncs.com/api/v1"),
+            estimate_happywan_points(
+                "1080p",
+                45,
+                input_video_duration=45.0,
+                base_url="https://ws.ap-southeast-1.maas.aliyuncs.com/api/v1",
+            ),
+        )
+
+
 ALL_MODELS = [
     Seedance15ProDef,
     GeminiOmni12Def,
@@ -1865,6 +2096,7 @@ ALL_MODELS = [
     Seedance2MiniDef,
     Seedance2FastDef,
     HappyHorse11Def,
+    HappyWanDef,
     Wan30Def,
     MiniMaxH3Def,
     Wan22VideogenDef,

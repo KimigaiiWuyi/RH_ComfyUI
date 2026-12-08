@@ -96,7 +96,13 @@ def _classify_business(
     return kind, phase, transient
 
 
-def raise_if_error(http_status: int, payload: dict[str, object], *, stage: "Stage" = "other") -> None:
+def raise_if_error(
+    http_status: int,
+    payload: dict[str, object],
+    *,
+    stage: "Stage" = "other",
+    channel: str = _CHANNEL,
+) -> None:
     code = _code(payload)
     if http_status == 200 and code == 0:
         return
@@ -109,20 +115,20 @@ def raise_if_error(http_status: int, payload: dict[str, object], *, stage: "Stag
         phase=phase,
         http_status=http_status or None,
         transient=transient,
-        channel=_CHANNEL,
+        channel=channel,
         code=str(business),
         user_message=text,
     )
 
 
-def created_task_id(payload: dict[str, object]) -> str:
+def created_task_id(payload: dict[str, object], *, channel: str = _CHANNEL) -> str:
     data = _object_dict(payload["data"]) if "data" in payload else None
     if data is None:
         raise ChannelError(
             "可灵创建响应缺少 data",
             kind=FailureKind.PROVIDER_FAULT,
             phase=Phase.REJECTED,
-            channel=_CHANNEL,
+            channel=channel,
             user_message="可灵没有返回任务号,请稍后重试。",
         )
     raw = data["id"] if "id" in data else data["task_id"] if "task_id" in data else None
@@ -134,7 +140,7 @@ def created_task_id(payload: dict[str, object]) -> str:
         "可灵创建响应缺少任务号",
         kind=FailureKind.PROVIDER_FAULT,
         phase=Phase.REJECTED,
-        channel=_CHANNEL,
+        channel=channel,
         user_message="可灵没有返回任务号,请稍后重试。",
     )
 
@@ -240,14 +246,14 @@ def parse_poll(payload: dict[str, object]) -> KlingPoll:
     return KlingPoll(done=False, failed=False, message=message, urls=[], raw=payload)
 
 
-def as_object_dict(raw: object) -> dict[str, object]:
+def as_object_dict(raw: object, *, channel: str = _CHANNEL) -> dict[str, object]:
     found = _object_dict(raw)
     if found is None:
         raise ChannelError(
             "可灵响应不是 JSON 对象",
             kind=FailureKind.PROVIDER_FAULT,
             phase=Phase.REJECTED,
-            channel=_CHANNEL,
+            channel=channel,
             user_message="可灵返回了无法识别的响应,请稍后重试。",
         )
     return found

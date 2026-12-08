@@ -558,9 +558,10 @@ SERVICE_CONFIG_DEFAULT: Dict[str, GSC] = {
         "2",
     ),
     "divider_happyhorse": GsDivider(
-        "DashScope(HappyHorse / 万相 / Qwen-Audio / Qwen-Image)",
-        "阿里云 DashScope:HappyHorse 1.1、万相 3.0、Qwen-Audio TTS 与"
+        "DashScope(HappyHorse / HappyWan / 万相 / Qwen-Audio / Qwen-Image)",
+        "阿里云 DashScope:HappyHorse 1.1、HappyWan、万相 3.0、Qwen-Audio TTS 与"
         " Qwen-Image 2.0 / 2.1 / 3.0 共用下方 API Key。"
+        "HappyWan 仅支持业务空间专属域名({WorkspaceId}.{region}.maas.aliyuncs.com)。"
         "图像走同步 multimodal-generation,不建异步任务。"
         "须在启用列表勾选后才分发;供应商总开关关闭则全部不可用。"
         "改完即时生效。",
@@ -568,7 +569,7 @@ SERVICE_CONFIG_DEFAULT: Dict[str, GSC] = {
     ),
     "HappyHorse_Enable_dashscope": GsBoolConfig(
         "启用 DashScope 供应商",
-        "是否启用官方 DashScope 通道。禁用后官方 happyhorse1.1 / wan3.0 /"
+        "是否启用官方 DashScope 通道。禁用后官方 happyhorse1.1 / wan3.0 / happywan /"
         " Qwen-Audio TTS / Qwen-Image 通道不参与分发;"
         "若已挂外部插件通道,模型仍可用。",
         True,
@@ -578,7 +579,7 @@ SERVICE_CONFIG_DEFAULT: Dict[str, GSC] = {
         "DashScope API 根地址(不含尾斜杠)。默认华北2北京;国际站改为 dashscope-intl;支持修改为自定义反代地址。"
         "图像同步会在根地址后接 /services/aigc/multimodal-generation/generation。"
         "主机名含 dashscope-intl 或 ap-southeast 时,图像按新加坡价格计。"
-        "以 /api/v1 结尾的业务空间 maas 域名可以出图;"
+        "以 /api/v1 结尾的业务空间 maas 域名可以出图,并可供 HappyWan 自动复用;"
         "语音 WebSocket 仍要 dashscope 或 dashscope-intl 主机名。",
         "https://dashscope.aliyuncs.com/api/v1",
         options=[
@@ -586,20 +587,28 @@ SERVICE_CONFIG_DEFAULT: Dict[str, GSC] = {
             "https://dashscope-intl.aliyuncs.com/api/v1",
         ],
     ),
+    "DashScope_Workspace_BaseURL": GsStrConfig(
+        "DashScope 业务空间 Base URL(HappyWan)",
+        "HappyWan 系列仅支持业务空间专属域名(不支持 dashscope.aliyuncs.com),"
+        "格式 https://{WorkspaceId}.{region}.maas.aliyuncs.com/api/v1"
+        "(填写裸域名时会自动补 /api/v1)。"
+        "若上方 DashScope Base URL 已填业务空间 maas 域名,此处可留空自动复用。",
+        "",
+    ),
     "DashScope_Enabled_Models": GsListStrConfig(
         "启用的 DashScope 模型",
         "勾选要走官方 DashScope 通道的模型;可自由添加内部模型名。"
-        "留空则官方通道全关。happyhorse1.1 / wan3.0 若已挂外部插件通道,模型本身仍可用。"
-        "可选:happyhorse1.1 / wan3.0 / qwen-audio-3.0-tts-flash / qwen-audio-3.0-tts-plus /"
+        "留空则官方通道全关。happyhorse1.1 / wan3.0 / happywan 若已挂外部插件通道,模型本身仍可用。"
+        "可选:happyhorse1.1 / wan3.0 / happywan / qwen-audio-3.0-tts-flash / qwen-audio-3.0-tts-plus /"
         " qwen-audio-3.1-tts-flash / qwen-image-3.0-pro / qwen-image-3.0 /"
         " qwen-image-2.1-pro / qwen-image-2.1-turbo / qwen-image-2.0-pro / qwen-image-2.0。"
-        "后加的 qwen-audio 与 qwen-image 名称,已保存的旧列表不会自动勾上,需要手动加上。",
+        "后加的新模型名称,已保存的旧列表不会自动勾上,需要手动加上。",
         list(_DASHSCOPE_MODEL_NAMES),
         options=list(_DASHSCOPE_MODEL_NAMES),
     ),
     "HappyHorse_apikey_dashscope": GsStrConfig(
         "DashScope API Key",
-        "阿里云 DashScope / 千问AI 平台 API Key。HappyHorse 1.1、万相 3.0、Qwen-Audio TTS 与 Qwen-Image 共用。",
+        "阿里云 DashScope / 百炼 API Key。HappyHorse 1.1、HappyWan、万相 3.0、Qwen-Audio TTS 与 Qwen-Image 共用。",
         "",
     ),
     "divider_tx_aiart": GsDivider(

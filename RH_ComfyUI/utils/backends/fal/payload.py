@@ -210,6 +210,10 @@ def prepare(model_name: str, request: GenerationRequest, *, for_estimate: bool =
         from .payload_seedance import prepare_seedance
 
         return prepare_seedance(model_name, request, for_estimate=for_estimate)
+    if model_name == "happywan":
+        from .payload_happywan import prepare_happywan
+
+        return prepare_happywan(model_name, request, for_estimate=for_estimate)
     if model_name == "gpt-image-2" or model_name.startswith("banana"):
         from .payload_image import prepare_image
 

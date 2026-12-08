@@ -208,6 +208,26 @@ points  = ceil(seconds × rate × 100)   # 1 元 = 100 积分,最小 1
 
 时长 4~15 秒。须在 `MiniMax_Enabled_Models` 勾选 `minimax_h3`。
 
+### 15.2.4c 视频 — 按输入+输出秒数计价(HappyWan)
+
+**代表模型**:`happywan`(源码 `utils/mappers/happywan_billing.py`)
+
+**公式**(阿里云百炼官方按量人民币,开关音频同价,失败不计费):
+
+```
+seconds = 输入视频秒数 + 输出视频秒数
+points  = ceil(seconds × rate × 100)   # 1 元 = 100 积分,最小 1
+```
+
+| 区域(`happywan_region`) | 480P | 720P | 1080P |
+|---|---|---|---|
+| 北京 / 全球(非新加坡) | 0.30 元/s | 0.60 元/s | 1.20 元/s |
+| 新加坡国际站(`ap-southeast` / `dashscope-intl`) | 0.37471 元/s | 0.74942 元/s | 1.49884 元/s |
+
+- 时长 2~45 秒或 `-1`(智能时长;无输入视频时代理预留 15 秒);视频编辑模式自动归一化为 `-1` 并按输入视频时长估输出。
+- `settle_happywan_points` 优先用 DashScope `raw_usage` 的 `input_video_duration`/`output_video_duration`/`SR` 或 fal 顶层 `duration` 结算。
+- `point_range`:北京 480p×2s (`60`) ~ 新加坡 1080p×(45s 输入+45s 输出) (`13490`)。
+
 ### 15.2.5 视频 — 按输出时长(Wan2.2)
 
 **公式**:`points = max(int(duration * 60), 1)` —— 0.6 元/秒 = 60 积分/秒。

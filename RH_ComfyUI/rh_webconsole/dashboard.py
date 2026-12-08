@@ -126,6 +126,7 @@ _CHANNEL_LABELS: dict[str, str] = {
     "gpt-image-2": "GPT Image 2",
     "gpt_image2": "GPT Image 2",
     "happyhorse": "HappyHorse 视频",
+    "happywan": "HappyWan 视频",
     "kling": "快手可灵",
     "mimo": "小米 MiMo TTS",
     "minimax": "MiniMax",

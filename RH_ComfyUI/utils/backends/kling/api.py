@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from typing import Mapping
+from collections.abc import Callable
 
 import httpx
 
@@ -34,21 +35,45 @@ _POLL_TIMEOUT = httpx.Timeout(60.0)
 
 
 class KlingAPI(PollingChannelMixin):
-    """创建、轮询、下载。没有上游取消接口。"""
+    """创建、轮询、下载。没有上游取消接口。
+
+    外部兼容供应商只需注入 ``channel_name``、``endpoint_resolver`` 与
+    ``auth_header_resolver`` 即可复用整套可灵协议客户端。
+    """
+
+    def __init__(
+        self,
+        *,
+        channel_name: str = _CHANNEL,
+        endpoint_resolver: Callable[[], str] | None = None,
+        auth_header_resolver: Callable[[], str | None] | None = None,
+    ) -> None:
+        self._channel = channel_name
+        self._endpoint_resolver = endpoint_resolver
+        self._auth_header_resolver = auth_header_resolver
+
+    def endpoint(self) -> str:
+        raw = self._endpoint_resolver() if self._endpoint_resolver is not None else endpoint()
+        return raw.strip().rstrip("/")
+
+    def authorization_header(self) -> str | None:
+        if self._auth_header_resolver is not None:
+            return self._auth_header_resolver()
+        return authorization_header()
 
     async def run(self, submit: KlingSubmit, *, model_name: str) -> NodeOutput:
         set_wire_from_http_body(submit.body, prompt=submit.prompt or None)
         created = await self._exchange(
             "POST", submit.path, json_body=submit.body, timeout=_CREATE_TIMEOUT, stage="create"
         )
-        task_id = created_task_id(created)
+        task_id = created_task_id(created, channel=self._channel)
         encoded = encode_vendor_task(submit.poll_token, task_id)
         from ....core.dispatch.active_tasks import get_active_task_registry
 
         await get_active_task_registry().bind_vendor_cancel(
             vendor_task_id=encoded,
             cancel_remote=None,
-            channel_name=_CHANNEL,
+            channel_name=self._channel,
         )
         final = await self.poll_until_done(encoded, self.poll_once)
         return await self._to_output(final, encoded=encoded, task_id=task_id, model_name=model_name, kind=submit.kind)
@@ -85,7 +110,7 @@ class KlingAPI(PollingChannelMixin):
                 kind=FailureKind.PROVIDER_FAULT,
                 phase=Phase.ACCEPTED,
                 retryable=False,
-                channel=_CHANNEL,
+                channel=self._channel,
                 user_message="可灵任务结果异常,请稍后重试。",
             )
         if final.failed:
@@ -94,7 +119,7 @@ class KlingAPI(PollingChannelMixin):
                 kind=FailureKind.TASK_FAILED,
                 phase=Phase.ACCEPTED,
                 retryable=False,
-                channel=_CHANNEL,
+                channel=self._channel,
                 code="TASK_FAILED",
                 user_message=final.message or "可灵任务失败。",
             )
@@ -104,19 +129,19 @@ class KlingAPI(PollingChannelMixin):
                 kind=FailureKind.TASK_FAILED,
                 phase=Phase.ACCEPTED,
                 retryable=False,
-                channel=_CHANNEL,
+                channel=self._channel,
                 code="EMPTY_RESULT",
                 user_message="可灵没有返回结果地址,请稍后重试。",
             )
         primary = final.urls[0]
-        data = await download_with_network_retry(primary, label="kling result")
+        data = await download_with_network_retry(primary, label=f"{self._channel} result")
         mime = "video/mp4" if kind == "video" else _image_mime(primary)
         return NodeOutput(
             status="ok",
             output_type=kind,
             data=data,
             mime_type=mime,
-            usage={"task_id": task_id, "provider": _CHANNEL, "model": model_name},
+            usage={"task_id": task_id, "provider": self._channel, "model": model_name},
             raw={"task_id": task_id, "urls": list(final.urls)},
             metadata={"task_id": encoded, "result_urls": list(final.urls)},
         )
@@ -131,12 +156,12 @@ class KlingAPI(PollingChannelMixin):
         timeout: httpx.Timeout,
         stage: "Stage" = "other",
     ) -> dict[str, object]:
-        url = f"{endpoint()}{path}"
+        url = f"{self.endpoint()}{path}"
         headers: dict[str, str] = {"Content-Type": "application/json"}
-        auth = authorization_header()
+        auth = self.authorization_header()
         if auth:
             headers["Authorization"] = auth
-        logger.info(f"[Kling] {method} {path}")
+        logger.info(f"[{self._channel}] {method} {path}")
         try:
             async with RetryingAsyncClient(timeout=timeout) as client:
                 response = await client.request(method, url, headers=headers, json=json_body, params=query)
@@ -149,7 +174,7 @@ class KlingAPI(PollingChannelMixin):
                 phase=classify_transport(exc, stage=stage)[1],
                 retryable=True,
                 transient=True,
-                channel=_CHANNEL,
+                channel=self._channel,
                 code="PROVIDER_NETWORK_ERROR",
                 user_message="可灵网络异常,请稍后重试。",
             ) from exc
@@ -164,11 +189,11 @@ class KlingAPI(PollingChannelMixin):
                 kind=FailureKind.PROVIDER_FAULT,
                 phase=bad_phase,
                 http_status=response.status_code,
-                channel=_CHANNEL,
+                channel=self._channel,
                 user_message="可灵返回了无法识别的响应,请稍后重试。",
             ) from exc
-        payload = as_object_dict(raw)
-        raise_if_error(response.status_code, payload, stage=stage)
+        payload = as_object_dict(raw, channel=self._channel)
+        raise_if_error(response.status_code, payload, stage=stage, channel=self._channel)
         return payload
 
     @staticmethod

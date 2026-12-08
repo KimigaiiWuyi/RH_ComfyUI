@@ -61,6 +61,8 @@ cancel_generation(trace_id | record_id)
 | Seedance `ark` | 方舟 generations tasks | ✅ `DELETE .../tasks/{id}` | ✅ poll |
 | Seedance 通道名 `runninghub` | Seedance RH 视频端点(**不是** Comfy 工作流 cancel 那条) | 跟模型 flag | ✅ poll |
 | HappyHorse `dashscope` | DashScope async | ✅ `POST .../tasks/{id}/cancel`(**仅 PENDING**) | ✅ poll |
+| HappyWan `dashscope` / `fal` | 百炼业务空间 async / fal 队列 | ✅ `dashscope` 仅 PENDING / `fal` 仅队列 | ✅ poll(保留 `mov` MIME) |
+| 可灵 `kling` / 外部 `*_kling` | 可灵异步任务 | ❌ 无上游 cancel 端点(本地仍可打断) | ✅ `/tasks` poll(经通道 `get_resume_client()`) |
 | MiniMax H3 `minimax-h3` | `DELETE /v2/video_generation/{id}` | ✅ **仅 queued** 可取消;running 上游拒绝,本地仍停轮询 | ✅ `GET /v2/query/video_generation/{id}`(7 天) |
 | Gemini 生图 | `generate_content` 单次请求 | ❌ 无上游 task(本地仍可打断) | 仅历史 interaction id |
 
@@ -159,7 +161,7 @@ result = await resume_poll(
 
 ### 支持矩阵(与 §20.2 表一致)
 
-- seedance / happyhorse / minimax-h3 / rh_app / comfyui / gemini-image(及同类)
+- seedance / happyhorse / happywan / kling(含外部 `*_kling` 通道) / fal / minimax-h3 / rh_app / comfyui / gemini-image(及同类)
 - **不支持**:纯 sync、无 task_id、未知 backend → 宿主应 fail+退款,勿半吊子 poll
 
 ### 异常
@@ -226,7 +228,7 @@ dispatch finally → clear_wire_audit()
 | backend | 捕获点 |
 |---------|--------|
 | Seedance | `provider.run` 在 `_request` 前 `set_wire_from_http_body(masked)` |
-| HappyHorse | 同上 |
+| HappyHorse / HappyWan | 同上 |
 | MiniMax H3 | `h3_provider.run` 在 `_request` 前 `set_wire_from_http_body(masked)` |
 | rh_app | submit 前 `webappId` + `nodeInfoList` + 入参 prompt |
 | ComfyUI | `/prompt` 成功后 `request=p`(workflow 图) |

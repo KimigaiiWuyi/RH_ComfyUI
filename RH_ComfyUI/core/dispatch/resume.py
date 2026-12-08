@@ -308,7 +308,7 @@ def _channel_implies_backend(channel: str) -> str:
     if ch.startswith("gateway_slot") or ch.startswith("gateway_"):
         if "seedance" in ch:
             return "seedance"
-        if "happyhorse" in ch:
+        if "happyhorse" in ch or "happywan" in ch or "wan30" in ch:
             return "happyhorse"
         if "minimax_h3" in ch or "minimax-h3" in ch:
             return "minimax-h3"
@@ -330,11 +330,11 @@ def _channel_implies_backend(channel: str) -> str:
         return ""
     if ch in ("ark",) or ch.startswith("seedance"):
         return "seedance"
-    if ch in ("dashscope",) or "happyhorse" in ch or "wan30" in ch or "wan3" in ch:
+    if ch in ("dashscope",) or "happyhorse" in ch or "happywan" in ch or "wan30" in ch or "wan3" in ch:
         return "happyhorse"
     if ch in ("minimax-h3",) or ch.startswith("minimax-h3"):
         return "minimax-h3"
-    if ch == "kling":
+    if ch == "kling" or ch.endswith("_kling") or ch.endswith("-kling"):
         return "kling"
     if ch == "fal":
         return "fal"
@@ -374,13 +374,13 @@ def _infer_backend(*, backend: str, model: str, channel: str) -> str:
         # 原生 gpt-image-2 多为同步 OpenAI 兼容;无 vendor_task_id 语义,禁止走 Gemini resume
         if b == "gpt-image-2":
             return "gpt-image-2"
-        if b == "wan30":
+        if b in ("wan30", "happywan"):
             return "happyhorse"
         return b
 
     if "seedance" in m:
         return "seedance"
-    if "happyhorse" in m:
+    if "happyhorse" in m or "happywan" in m:
         return "happyhorse"
     if "wan3" in m:
         return "happyhorse"
@@ -409,7 +409,7 @@ def _infer_backend(*, backend: str, model: str, channel: str) -> str:
             nb = _node_backend(mo)
             if nb == "gpt-image-2":
                 return "gpt-image-2"
-            if nb == "wan30":
+            if nb in ("wan30", "happywan"):
                 return "happyhorse"
             if nb:
                 return nb
@@ -429,9 +429,10 @@ def _kind_for_model(model: str, backend: str) -> str:
         pass
     m = (model or "").lower()
     if (
-        backend in ("seedance", "happyhorse", "minimax-h3", "wan30")
+        backend in ("seedance", "happyhorse", "happywan", "minimax-h3", "wan30")
         or "seedance" in m
         or "happyhorse" in m
+        or "happywan" in m
         or "wan3" in m
         or "minimax_h3" in m
     ):
@@ -765,12 +766,21 @@ async def _resume_seedance(
 
 
 def _resolve_happyhorse_channel(channel: str, model: str) -> tuple[Any, str]:
-    """按 channel 名从 registry 取 HappyHorse 通道;缺省 builtin dashscope。"""
+    """按 channel 名从 registry 取 DashScope 视频通道;缺省按模型选内置通道。"""
     from ..channels.registry import channel_registry
+    from ...utils.backends.wan30.channel import Wan30Channel
+    from ...utils.backends.happywan.channel import HappyWanChannel
     from ...utils.backends.happyhorse.channel import HappyHorseChannel
 
     requested = (channel or "").strip()
-    ch_map: dict[str, Any] = {"dashscope": HappyHorseChannel()}
+    m = (model or "").strip().lower()
+    if "happywan" in m:
+        default_ch: Any = HappyWanChannel()
+    elif "wan3" in m:
+        default_ch = Wan30Channel()
+    else:
+        default_ch = HappyHorseChannel()
+    ch_map: dict[str, Any] = {"dashscope": default_ch}
     try:
         for b in channel_registry.bindings_for(model):
             ch_map[b.channel.name] = b.channel
@@ -779,7 +789,7 @@ def _resolve_happyhorse_channel(channel: str, model: str) -> tuple[Any, str]:
     if requested:
         ch = ch_map.get(requested)
         if ch is None:
-            raise ResumeNotSupportedError(f"HappyHorse 通道不存在: {requested!r}(可用: {sorted(ch_map.keys())})")
+            raise ResumeNotSupportedError(f"DashScope 视频通道不存在: {requested!r}(可用: {sorted(ch_map.keys())})")
         return ch, requested
     return ch_map["dashscope"], "dashscope"
 
@@ -791,7 +801,9 @@ async def _resume_happyhorse(
     model: str,
     on_progress: Optional[ProgressCallback],
 ) -> GenerationResult:
+    from ...utils.backends.dashscope.config import dashscope_workspace_credentials
     from ...utils.backends.seedance.channel import _download
+    from ...utils.backends.happywan.provider import HappyWanProvider
     from ...utils.backends.seedance.provider import NormalizedStatus
     from ...utils.backends.happyhorse.channel import (
         _dry_run_enabled,
@@ -799,44 +811,81 @@ async def _resume_happyhorse(
     )
     from ...utils.backends.happyhorse.provider import HappyHorseProvider
 
+    m = (model or "").strip().lower()
+    is_happywan = "happywan" in m
     ch, ch_name = _resolve_happyhorse_channel(channel, model)
     try:
         provider: Any = _provider_from_channel(ch, ch_name)
     except ResumeNotSupportedError:
         provider = None
     if not _provider_has_api_key(provider):
-        creds = service_config_credentials()
-        if not creds.api_key:
-            raise ResumeNotSupportedError("HappyHorse 凭证不可用")
-        provider = HappyHorseProvider(
+        creds = dashscope_workspace_credentials() if is_happywan else service_config_credentials()
+        if not creds.api_key or (is_happywan and not creds.base_url):
+            raise ResumeNotSupportedError("HappyWan 凭证不可用" if is_happywan else "HappyHorse 凭证不可用")
+        provider_cls = HappyWanProvider if is_happywan else HappyHorseProvider
+        provider = provider_cls(
             api_key=creds.api_key,
             base_url=creds.base_url,
             dry_run=_dry_run_enabled(),
         )
     if provider is None:
-        raise ResumeNotSupportedError("HappyHorse 凭证不可用")
+        raise ResumeNotSupportedError("HappyWan 凭证不可用" if is_happywan else "HappyHorse 凭证不可用")
 
-    await _emit(on_progress, "resuming", 10, f"恢复 HappyHorse 轮询({ch_name})")
+    label = "HappyWan" if is_happywan else "HappyHorse"
+    await _emit(on_progress, "resuming", 10, f"恢复 {label} 轮询({ch_name})")
     final = await provider.poll_until_done(vendor_task_id, on_progress=None)
     if final.status == NormalizedStatus.FAILED:
-        raise ResumeFailedError(f"HappyHorse 任务失败: {final.raw}", definitive=True)
+        raise ResumeFailedError(f"{label} 任务失败: {final.raw}", definitive=True)
     if final.status == NormalizedStatus.CANCELLED:
-        raise ResumeCancelledError("HappyHorse 任务已取消")
+        raise ResumeCancelledError(f"{label} 任务已取消")
     if not final.video_url:
-        raise ResumeFailedError(f"HappyHorse 成功但无 video_url: {final.raw}")
+        raise ResumeFailedError(f"{label} 成功但无 video_url: {final.raw}")
 
     await _emit(on_progress, "downloading", 90, "下载视频")
     video = await _download(final.video_url)
+    outputs: dict[str, bytes] = {}
+    if final.last_frame_url:
+        try:
+            outputs["last_frame"] = await _download(final.last_frame_url, timeout=120)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[resume_poll] {label} 尾帧下载失败: {exc}")
+
+    from ...utils.backends.happywan.channel import resolve_happywan_mime_type
+
+    mime_type = resolve_happywan_mime_type(final) if is_happywan else "video/mp4"
     return GenerationResult(
         kind="video",
         model=model,
-        backend="happyhorse",
+        backend="happywan" if is_happywan else "happyhorse",
         data=video,
-        mime_type="video/mp4",
+        outputs=outputs,
+        mime_type=mime_type,
         usage=dict(final.usage or {}, task_id=final.id, provider=ch_name),
         raw=final.raw,
         metadata={"task_id": final.id, "channel": ch_name, "resumed": True},
     )
+
+
+def _resolve_kling_api(channel: str, model: str) -> tuple[Any, str]:
+    """解析可灵 API 客户端:外部兼容通道优先从 channel_registry 取,缺省走官方 KlingAPI。"""
+    from ..channels.registry import channel_registry
+    from ...utils.backends.kling.api import KlingAPI
+
+    requested = (channel or "").strip()
+    if not requested or requested == "kling":
+        return KlingAPI(), "kling"
+    try:
+        for b in channel_registry.bindings_for(model):
+            if b.channel.name != requested:
+                continue
+            client = _resume_client_from_channel(b.channel, requested)
+            if isinstance(client, KlingAPI):
+                return client, requested
+    except ResumeNotSupportedError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        raise ResumeNotSupportedError(f"无法解析可灵通道 {requested}: {exc}") from exc
+    raise ResumeNotSupportedError(f"可灵通道不存在: {requested!r}")
 
 
 async def _resume_kling(
@@ -844,23 +893,24 @@ async def _resume_kling(
     vendor_task_id: str,
     model: str,
     kind: str,
+    channel: str = "kling",
     on_progress: Optional[ProgressCallback],
 ) -> GenerationResult:
     """可灵:按任务号前缀继续轮询。不发起第二次创建。"""
     from ..base.errors import ChannelError
-    from ...utils.backends.kling.api import KlingAPI
 
+    api, ch_name = _resolve_kling_api(channel, model)
     resolved = kind if kind in {"image", "video"} else _kind_for_model(model, "kling")
-    await _emit(on_progress, "resuming", 10, "恢复可灵轮询")
+    await _emit(on_progress, "resuming", 10, f"恢复可灵轮询({ch_name})")
     try:
-        output = await KlingAPI().resume(vendor_task_id, model_name=model, kind=resolved)
+        output = await api.resume(vendor_task_id, model_name=model, kind=resolved)
     except ChannelError as exc:
         # 任务已失败或成功但没有地址,再查结果相同。网络错误留给上层记为不确定。
         if exc.code in {"TASK_FAILED", "EMPTY_RESULT"}:
             raise ResumeFailedError(exc.user_message or str(exc), definitive=True) from exc
         raise
     meta = dict(output.metadata)
-    meta["channel"] = "kling"
+    meta["channel"] = ch_name
     meta["resumed"] = True
     return GenerationResult(
         kind=resolved,
@@ -1275,9 +1325,10 @@ async def resume_poll(
                 record_id=record_id,
                 allow_cancel=False,
             )
+            ch_name = channel or "kling"
             await reg.bind_vendor_task(
                 vendor_task_id=vendor_task_id,
-                channel_name="kling",
+                channel_name=ch_name,
                 cancel_remote=None,
                 ag=ag,
             )
@@ -1286,6 +1337,7 @@ async def resume_poll(
                     vendor_task_id=vendor_task_id,
                     model=model,
                     kind=kind,
+                    channel=ch_name,
                     on_progress=on_progress,
                 )
             finally:
@@ -1817,6 +1869,7 @@ def can_resume(*, backend: str = "", model: str = "", channel: str = "", vendor_
         "happyhorse",
         "minimax-h3",
         "kling",
+        "fal",
         "rh_app",
         "comfyui",
         "gemini-image",

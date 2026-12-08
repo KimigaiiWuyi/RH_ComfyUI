@@ -35,6 +35,7 @@ from ...utils.backends.seedance.draft import (
     apply_seedance25_round_resolution,
 )
 from ...utils.backends.seedance.config import is_seedance_model_enabled_on
+from ...utils.backends.happywan.channel import builtin_happywan_channels
 from ...utils.backends.seedance.channel import builtin_seedance_channels
 from ...utils.backends.happyhorse.channel import builtin_happyhorse_channels
 from ...utils.backends.minimax.h3_channel import builtin_minimax_h3_channels
@@ -1396,11 +1397,201 @@ class GeminiOmniVideoModel(VideoPipelineModel):
         return f"{self.display_name} 无可用供应商:请配置 Gemini 或外部供应商插件"
 
 
+class HappyWanVideoModel(VideoPipelineModel):
+    """HappyWan:文生 / 首帧 / 尾帧 / 首尾帧 / 全能参考(≤70) / 编辑 / 续写。
+
+    阿里云百炼业务空间专属域名({WorkspaceId}.{region}.maas.aliyuncs.com) + fal / 外部插件通道。
+    DashScope / fal / 外部插件通道均支持远端取消(supports_remote_cancel=True)。
+    """
+
+    supports_remote_cancel = True
+
+    MAX_IMAGES = 50
+    MAX_VIDEOS = 10
+    MAX_AUDIOS = 10
+    MAX_REFERENCE_TOTAL = 70
+    MAX_PROMPT_CHARS = 25000
+    ref_video_min_s = 2.0
+    ref_video_max_s = 45.0
+    ref_video_loop_target_s = 2.5
+    ref_video_trim_target_s = 44.5
+    ref_video_min_pixels = 407696
+    ref_audio_max_s = 45.0
+    ref_audio_trim_target_s = 44.5
+
+    def __init__(self, node: NodeDef) -> None:
+        super().__init__(node)
+        self.supported_shapes = {
+            VideoTaskShape.TEXT2VIDEO,
+            VideoTaskShape.IMAGE2VIDEO,
+            VideoTaskShape.FIRST_LAST_FRAME,
+            VideoTaskShape.MULTIMODAL,
+            VideoTaskShape.VIDEO_EDIT,
+            VideoTaskShape.VIDEO_EXTEND,
+        }
+        self.supported_resolutions = ["480p", "720p", "1080p"]
+        self.supported_ratios = ["adaptive", "21:9", "16:9", "4:3", "1:1", "3:4", "9:16"]
+        self.supports_generate_audio = True
+        self.max_reference_total = self.MAX_REFERENCE_TOTAL
+        self.card = ModelCard(
+            description=node.description or "阿里云百炼 HappyWan 统一视频生成:最长 45 秒,支持多参考/编辑/续写",
+            strengths=[
+                "最长 45 秒输出与最长 45 秒音视频参考",
+                "最多 70 个多模态参考(50 图 / 10 视频 / 10 音频)",
+                "支持首帧 / 尾帧 / 首尾帧 / 全能参考 / 视频编辑 / 视频续写",
+                "支持返回尾帧图与 MP4 / MOV 输出",
+            ],
+            categories=["短视频", "长视频", "多素材合成", "视频编辑", "音画同步"],
+            weaknesses=[
+                "官方直连仅支持阿里云百炼业务空间专属域名(不支持 dashscope.aliyuncs.com)",
+                "视频编辑强制 adaptive 且自动使用 -1 时长;视频续写仅接受视频素材",
+            ],
+            sample_prompts=[
+                "图1为主角,视频1为运镜参考,音频1为配乐,在雨夜霓虹街区奔跑",
+                "将视频1中的背景替换为雪山日落,保持主体动作一致",
+            ],
+            languages=["zh", "en"],
+            speed_hint="slow",
+        )
+
+    def shape_of(self, request: GenerationRequest) -> VideoTaskShape:
+        from ...utils.backends.happywan.classify import classify_happywan
+
+        return classify_happywan(request).shape
+
+    def validate(self, request: GenerationRequest) -> None:
+        from ...utils.backends.happywan.classify import classify_happywan
+
+        spec = classify_happywan(request)
+        n_img = len(spec.images())
+        n_vid = len(spec.videos())
+        n_aud = len(spec.audios())
+        total_media = n_img + n_vid + n_aud
+
+        if n_img > self.MAX_IMAGES:
+            raise ValidationError(f"{self.display_name} 最多 {self.MAX_IMAGES} 张参考图,当前 {n_img} 张")
+        if n_vid > self.MAX_VIDEOS:
+            raise ValidationError(f"{self.display_name} 最多 {self.MAX_VIDEOS} 段参考视频,当前 {n_vid} 段")
+        if n_aud > self.MAX_AUDIOS:
+            raise ValidationError(f"{self.display_name} 最多 {self.MAX_AUDIOS} 段参考音频,当前 {n_aud} 段")
+        if total_media > self.MAX_REFERENCE_TOTAL:
+            raise ValidationError(
+                f"{self.display_name} 参考素材合计最多 {self.MAX_REFERENCE_TOTAL} 个,当前 {total_media} 个"
+            )
+
+        prompt = (request.prompt or "").strip()
+        if len(prompt) > self.MAX_PROMPT_CHARS:
+            raise ValidationError(f"{self.display_name} 提示词最长 {self.MAX_PROMPT_CHARS} 字符,当前 {len(prompt)}")
+
+        duration = request.duration
+        if duration is None and isinstance(request.params, dict) and "duration" in request.params:
+            raw_dur = request.params["duration"]
+            if isinstance(raw_dur, int) and not isinstance(raw_dur, bool):
+                duration = raw_dur
+        if duration is not None and duration != 0 and duration != -1 and not (2 <= int(duration) <= 45):
+            raise ValidationError(f"{self.display_name} 时长须为 2~45 秒或 -1(智能时长),当前 {duration}")
+
+        if spec.output_format and spec.output_format not in ("mp4", "mov"):
+            raise ValidationError(f"{self.display_name} 输出格式仅支持 mp4 / mov,当前 {spec.output_format}")
+
+        frame_like = spec.shape in (VideoTaskShape.IMAGE2VIDEO, VideoTaskShape.FIRST_LAST_FRAME)
+        if frame_like and (n_vid or n_aud):
+            raise ValidationError(
+                f"{self.display_name} 的首帧/尾帧/首尾帧不能同时传参考视频或音频;"
+                "请改用 frame_mode=reference,或移除音视频素材"
+            )
+        if spec.shape == VideoTaskShape.IMAGE2VIDEO and n_img > 1:
+            raise ValidationError(f"{self.display_name} 的单帧图生模式只接受 1 张图片,当前 {n_img} 张")
+        if spec.shape == VideoTaskShape.FIRST_LAST_FRAME and n_img > 2:
+            raise ValidationError(f"{self.display_name} 的首尾帧模式最多接受 2 张图片,当前 {n_img} 张")
+
+        if spec.shape == VideoTaskShape.VIDEO_EDIT:
+            if n_vid < 1:
+                raise ValidationError(f"{self.display_name} 视频编辑模式需要至少 1 段参考视频")
+            if spec.ratio and spec.ratio != "adaptive":
+                raise ValidationError(f"{self.display_name} 视频编辑模式 ratio 必须为 adaptive,当前 {spec.ratio}")
+        elif spec.shape == VideoTaskShape.VIDEO_EXTEND:
+            if n_vid < 1:
+                raise ValidationError(f"{self.display_name} 视频续写模式需要至少 1 段参考视频")
+            if n_img > 0 or n_aud > 0:
+                raise ValidationError(f"{self.display_name} 视频续写模式仅接受参考视频,不可同时传入参考图片或音频")
+            if spec.ratio and spec.ratio != "adaptive":
+                raise ValidationError(f"{self.display_name} 视频续写模式 ratio 必须为 adaptive,当前 {spec.ratio}")
+
+        has_media = total_media > 0
+        if spec.shape == VideoTaskShape.TEXT2VIDEO and not prompt:
+            raise ValidationError(f"{self.display_name} 文生视频需要填写提示词")
+        if not prompt and not has_media:
+            raise ValidationError(f"{self.display_name} 需要提示词或至少 1 个参考素材(图/视频/音频)")
+
+        super().validate(request)
+
+    async def prepare_request(self, request: GenerationRequest) -> GenerationRequest:
+        return await prepare_ref_media_request(
+            request,
+            RefMediaPrep(
+                video_min_s=self.ref_video_min_s,
+                video_max_s=self.ref_video_max_s,
+                video_loop_target_s=self.ref_video_loop_target_s,
+                video_trim_target_s=self.ref_video_trim_target_s,
+                video_min_pixels=self.ref_video_min_pixels,
+                audio_max_s=self.ref_audio_max_s,
+                audio_trim_target_s=self.ref_audio_trim_target_s,
+                total_max_s=self.ref_video_max_s,
+                total_target_s=self.ref_video_trim_target_s,
+                image_log="happywan",
+            ),
+        )
+
+    def channel_bindings(self) -> list[ChannelBinding]:
+        from ...utils.backends.fal.channel import fal_binding
+
+        node = self.node
+        builtins = builtin_happywan_channels()
+        external = channel_registry.bindings_for(node.name)
+        if node.provider:
+            return lock_bindings_to_provider_family(
+                node.provider,
+                builtins,
+                external,
+                builtin_vendor_model="happywan",
+            )
+        bindings: list[ChannelBinding] = [ChannelBinding(ch, vendor_model="happywan") for ch in builtins.values()]
+        bindings.append(fal_binding("happywan"))
+        bindings.extend(external)
+        return bindings
+
+    async def execute_on_channel(
+        self,
+        request: GenerationRequest,
+        binding: ChannelBinding,
+        *,
+        on_progress: Optional[ProgressCallback] = None,
+    ) -> NodeOutput:
+        return await binding.channel.invoke(
+            request=request,
+            node=self.node,
+            on_progress=on_progress,
+            vendor_model=binding.vendor_model,
+        )
+
+    async def unavailable_reason(self) -> str:
+        notes: list[str] = []
+        for binding in self.channel_bindings():
+            if await binding.channel.check_available():
+                continue
+            notes.append(f"{binding.channel.name}: {await binding.channel.unavailable_reason()}")
+        if notes:
+            return f"{self.display_name} 无可用供应商({'; '.join(notes)})"
+        return f"{self.display_name} 无可用供应商"
+
+
 __all__ = [
     "SeedanceVideoModel",
     "Seedance25VideoModel",
     "Wan22VideoModel",
     "HappyHorseVideoModel",
+    "HappyWanVideoModel",
     "MiniMaxH3VideoModel",
     "Wan30VideoModel",
     "GeminiOmniVideoModel",

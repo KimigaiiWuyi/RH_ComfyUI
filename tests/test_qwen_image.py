@@ -110,7 +110,7 @@ def test_sizes_stay_inside_official_area() -> None:
 
 
 def test_options_append_image_names_after_tts() -> None:
-    assert DASHSCOPE_MODEL_OPTIONS[5:] == QWEN_IMAGE_NAMES
+    assert DASHSCOPE_MODEL_OPTIONS[6:] == QWEN_IMAGE_NAMES
     for name in QWEN_IMAGE_NAMES:
         assert name not in _IMAGE_MODEL_REAL_NAMES
 

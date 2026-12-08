@@ -13,6 +13,7 @@ FAL_VIDEO_MODELS: list[tuple[str, str]] = [
 ]
 # fal 也能承载这些已定义模型(模型×供应商正交;模型类在 channel_bindings 里挂 FalChannel)
 FAL_SHARED_MODELS: list[str] = [
+    "happywan",
     "minimax_h3",
     "minimax_h3_image",
     "seedance2",
@@ -35,6 +36,7 @@ APP_PREFIXES: dict[str, str] = {
     "flux3max": "blackforestlabs/flux-3-max",
     "h3max": "minimax/h3-max",
     "h3maxturbo": "minimax/h3-max-turbo",
+    "happywan": "alibaba/happy-wan",
     "minimax_h3": "minimax/h3",
     "minimax_h3_image": "minimax/h3-image",
     "seedance2": "bytedance/seedance-2.0",
@@ -122,6 +124,20 @@ H3_MAX_REFERENCE_AUDIOS = 3
 H3_MAX_REFERENCE_FILES = 12
 
 # ── 共享模型(MiniMax H3 官方型 / Seedance / 图像家族)的 fal 端点 ──
+
+# alibaba/happy-wan:五端点(t2v / i2v / reference / edit / extend)
+HAPPYWAN_FAL_ENDPOINTS: dict[str, str] = {
+    "text_to_video": "alibaba/happy-wan/text-to-video",
+    "image_to_video": "alibaba/happy-wan/image-to-video",
+    "reference_to_video": "alibaba/happy-wan/reference-to-video",
+    "edit_video": "alibaba/happy-wan/edit-video",
+    "extend_video": "alibaba/happy-wan/extend-video",
+}
+HAPPYWAN_FAL_RESOLUTIONS = ("480p", "720p", "1080p")
+HAPPYWAN_FAL_RATIOS = ("adaptive", "21:9", "16:9", "4:3", "1:1", "3:4", "9:16")
+HAPPYWAN_FAL_DURATION: tuple[int, int] = (2, 45)
+# (图, 视频, 音频, 总素材)
+HAPPYWAN_FAL_REF_CAPS: tuple[int, int, int, int] = (50, 10, 10, 70)
 
 # minimax/h3:与普通 H3 Max 同构但无关键帧位;resolution 是 480P/768P/2K/4K
 MMH3_ENDPOINTS: dict[str, str] = {
