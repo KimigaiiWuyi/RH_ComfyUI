@@ -4,7 +4,7 @@
 1. 计费口径(1K/2K/4K/8K、输入图、图层拆分 3~6 层、直接超分、硬遮罩、point_range、usage 结算)
 2. 零网络参数校验(透明+JPEG、图层拆分、放大 1K/8K patch 预算、硬遮罩底图/PNG 尺寸与像素)
 3. 媒体工具(EXIF 归正硬遮罩精确对齐、alpha>=16 紧致裁切与 bbox 映射、SVG 文本兜底提取)
-4. 协议与映射(extra_body 的 background/task/responseFormat/imageMetadata、thought 草图过滤、长超时)
+4. 协议与映射(extra_body 的 background/task/responseFormat/imageMetadata、thought 草图过滤、X-Server-Timeout 提示)
 5. 模型注册、通道装配(无 fal 伪通道)、模型清单与 estimate 端点
 """
 
@@ -17,6 +17,7 @@ from types import SimpleNamespace
 import pytest
 from PIL import Image
 
+import RH_ComfyUI.rh_config.comfyui_config as cfgmod
 from RH_ComfyUI.rh_models.api import build_model_catalog, estimate_model_points
 from RH_ComfyUI.core.base.errors import ValidationError
 from RH_ComfyUI.models.image.defs import Banana3Def
@@ -26,6 +27,7 @@ from RH_ComfyUI.utils.backends.gemini_image.api import (
     GeminiImageAPI,
     GeminiInputImage,
     GeminiGeneratedOutput,
+    _server_timeout_headers,
     _extract_generate_outputs,
 )
 from RH_ComfyUI.utils.mappers.gemini_image_media import (
@@ -43,6 +45,16 @@ from RH_ComfyUI.utils.mappers.nanobanana3_billing import (
     estimate_nanobanana3_points,
 )
 from RH_ComfyUI.utils.backends.gemini_image.config import GEMINI_MODEL_BANANA3, GEMINI_MODEL_OPTIONS
+
+
+class _FakeCfg:
+    """按 key 返回配置值的假 PLUGIN_CONFIG(缺省键返回 None 触发回落)。"""
+
+    def __init__(self, **values: object) -> None:
+        self._values = values
+
+    def get_config(self, key: str) -> SimpleNamespace:
+        return SimpleNamespace(data=self._values.get(key))
 
 
 def _make_png(w: int, h: int, color: tuple[int, int, int] | tuple[int, int, int, int] = (20, 40, 60)) -> bytes:
@@ -599,6 +611,7 @@ async def test_gemini_api_extra_body_and_thought_filtering(monkeypatch: pytest.M
     fake_client = SimpleNamespace(aio=SimpleNamespace(models=_FakeModels()))
     api = GeminiImageAPI()
     monkeypatch.setattr(api, "_build_client", lambda: fake_client)
+    monkeypatch.setattr(cfgmod, "PLUGIN_CONFIG", _FakeCfg(Dispatch_Timeout=900))
 
     base = _make_png(64, 64)
     mask = _make_png(64, 64, (255, 255, 255))
@@ -613,7 +626,6 @@ async def test_gemini_api_extra_body_and_thought_filtering(monkeypatch: pytest.M
         image_size="8K",
         image_background="transparent",
         output_mime_type="image/png",
-        timeout_ms=300_000,
     )
     assert len(outputs) == 1
     assert outputs[0].data == png_final  # thought 草图已被过滤
@@ -621,7 +633,9 @@ async def test_gemini_api_extra_body_and_thought_filtering(monkeypatch: pytest.M
     cfg = captured["config"]
     http_opts = getattr(cfg, "http_options", None)
     assert http_opts is not None
-    assert http_opts.timeout == 300_000
+    # 客户端硬超时交给 dispatch 预算;服务端提示头取 Dispatch_Timeout=900
+    assert http_opts.timeout is None
+    assert http_opts.headers["X-Server-Timeout"] == "900"
     extra = http_opts.extra_body
     assert extra["generationConfig"]["imageConfig"]["background"] == "TRANSPARENT"
     assert extra["generationConfig"]["responseFormat"] == {"image": {"mimeType": "IMAGE_PNG"}}
@@ -630,6 +644,17 @@ async def test_gemini_api_extra_body_and_thought_filtering(monkeypatch: pytest.M
     assert wire_parts[1]["imageMetadata"] == {"referenceType": "MASK"}
     assert wire_parts[0]["inlineData"]["data"] == base64.b64encode(base).decode("ascii")
     assert wire_parts[2] == {"text": "make masked region blue"}
+
+
+def test_server_timeout_headers_budget_and_fallback(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(cfgmod, "PLUGIN_CONFIG", _FakeCfg(Dispatch_Timeout=3600))
+    assert _server_timeout_headers() == {"X-Server-Timeout": "3600"}
+
+    # 0=不限时与非法值回落 1800s 服务端提示
+    monkeypatch.setattr(cfgmod, "PLUGIN_CONFIG", _FakeCfg(Dispatch_Timeout=0))
+    assert _server_timeout_headers() == {"X-Server-Timeout": "1800"}
+    monkeypatch.setattr(cfgmod, "PLUGIN_CONFIG", _FakeCfg())
+    assert _server_timeout_headers() == {"X-Server-Timeout": "1800"}
 
 
 @pytest.mark.asyncio

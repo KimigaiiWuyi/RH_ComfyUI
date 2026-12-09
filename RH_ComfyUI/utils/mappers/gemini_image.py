@@ -56,7 +56,6 @@ class GeminiImageMultiOutputClient(Protocol):
         image_task: str | None = ...,
         output_mime_type: str | None = ...,
         response_modalities: list[str] | None = ...,
-        timeout_ms: int | None = ...,
     ) -> list[GeminiGeneratedOutput]: ...
 
 
@@ -65,7 +64,6 @@ _NANO_BANANA_21_THINKING: tuple[str, ...] = ("minimal", "medium", "high")
 # Flash Lite Image 官方只有 minimal / high,默认 minimal。medium 会发上去被拒。
 _NANO_BANANA_2_LITE_THINKING: tuple[str, ...] = ("minimal", "high")
 _NANO_BANANA3_BACKGROUNDS: tuple[str, ...] = ("auto", "transparent", "opaque")
-_NANO_BANANA3_LONG_TIMEOUT_MS: int = 300_000
 
 
 def _is_flash_lite_image(model: str) -> bool:
@@ -288,13 +286,6 @@ async def _run_nano_banana3(
         elif not request.images:
             ratio = "1:1"
 
-    needs_long_timeout = (
-        layer_mode
-        or task in ("upscale", "svg_layering")
-        or hard_mask is not None
-        or image_size in ("4K", "8K")
-        or thinking_level == "high"
-    )
     generated = await api.generate_outputs(
         model=model,
         prompt=prompt,
@@ -307,7 +298,6 @@ async def _run_nano_banana3(
         image_task=api_task,
         output_mime_type=output_mime,
         response_modalities=response_modalities,
-        timeout_ms=_NANO_BANANA3_LONG_TIMEOUT_MS if needs_long_timeout else None,
     )
     raw = get_vendor_raw()
     usage = usage_from_gemini_raw(raw)

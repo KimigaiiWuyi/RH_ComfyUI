@@ -94,6 +94,14 @@ Gemini 已**不是** Adapter(不在 `backend_registry` 里)。
   外部插件复用 mapper 接 banana3 时必须实现 `generate_outputs()`;单输出客户端会 TypeError,
   不允许静默丢掉透明/upscale/SVG/硬遮罩参数。
   思考档只在 vendor id 含 `nano-banana-2.1` / `nano-banana-3` 时发送(upscale 不发)。
+- **客户端不设 HTTP 硬超时,服务端提示头统一从 `Dispatch_Timeout` 派生**。
+  `generate_outputs` 不接收也不下发 `timeout`——客户端掐断由 dispatch 预算
+  (`asyncio.wait_for` 包住排队+执行,取消传播进 httpx)负责,再设一层只会更紧、
+  误杀慢任务。但 SDK 只在 timeout 非空时才自动发 `X-Server-Timeout`,而该头是
+  上游服务端延长处理时限的唯一手段(Vertex 服务端默认 300s 就会放弃);
+  故 `api.py::_server_timeout_headers` 每次请求实时读 `Dispatch_Timeout` 手填此头
+  (0=不限时回落 1800s),8K / 批量放大 / 图层拆分等重请求才不会死在服务端默认时限上。
+  不要给单个模型加私有超时常量。
 - **双模互斥(SDK 硬约束)**:`Client(vertexai=True, project=…, api_key=…)` 会抛
   "Project/location and API key are mutually exclusive"。故用**显式开关**
   `Gemini_Image_Use_Vertex`:

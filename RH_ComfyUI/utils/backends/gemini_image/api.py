@@ -167,6 +167,23 @@ def _build_wire_contents_with_metadata(
     return [{"role": "user", "parts": wire_parts}]
 
 
+# Dispatch_Timeout=0(不限)时没有可发送的对应值,服务端提示回落到上游文档上限级大值
+_SERVER_TIMEOUT_FALLBACK_S = 1800
+
+
+def _server_timeout_headers() -> dict[str, str]:
+    """``X-Server-Timeout`` 服务端提示头,取 ``Dispatch_Timeout`` 预算(每次调用实时读,热更新)。
+
+    客户端硬超时统一交给 dispatch 预算(``asyncio.wait_for`` 取消会传播进 httpx),
+    此头只用于提示上游服务端不要在默认时限内提前放弃 8K / 批量放大 / 图层拆分等重请求。
+    """
+    from ....rh_config.comfyui_config import PLUGIN_CONFIG
+
+    raw = PLUGIN_CONFIG.get_config("Dispatch_Timeout").data
+    seconds = raw if isinstance(raw, int) and raw > 0 else _SERVER_TIMEOUT_FALLBACK_S
+    return {"X-Server-Timeout": str(seconds)}
+
+
 DEFAULT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com"
 
 
@@ -270,7 +287,6 @@ class GeminiImageAPI:
         image_task: Optional[str] = None,
         output_mime_type: Optional[str] = None,
         response_modalities: Optional[list[str]] = None,
-        timeout_ms: Optional[int] = None,
     ) -> list[GeminiGeneratedOutput]:
         """调用 generate_content 并返回全部输出产物(多图层 / 多图放大 / SVG + 预览)。"""
         from google.genai import types
@@ -349,10 +365,9 @@ class GeminiImageAPI:
         if has_ref_metadata:
             extra_body["contents"] = _build_wire_contents_with_metadata(effective_prompt, normalized_images)
 
-        http_options = (
-            types.HttpOptions(extra_body=extra_body or None, timeout=timeout_ms)
-            if (extra_body or timeout_ms is not None)
-            else None
+        http_options = types.HttpOptions(
+            extra_body=extra_body or None,
+            headers=_server_timeout_headers(),
         )
         config = types.GenerateContentConfig(
             response_modalities=modalities,
