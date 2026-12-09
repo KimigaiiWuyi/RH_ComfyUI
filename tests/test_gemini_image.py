@@ -785,3 +785,26 @@ def test_gemini_channel_sanitizes_html_and_transfer_and_400_errors(monkeypatch) 
             asyncio.run(ch.invoke(request=req, vendor_model="gemini-nano-banana-2.1"))
         assert expected in str(exc_info.value.user_message)
         assert "<html>" not in str(exc_info.value.user_message)
+
+
+def test_safe_dump_compacts_large_bytes_and_base64_without_full_stringify() -> None:
+    import time
+
+    from RH_ComfyUI.utils.backends.gemini_image.api import _safe_dump
+
+    class _HugeInteraction:
+        def model_dump(self) -> dict[str, object]:
+            return {
+                "status": "completed",
+                "outputs": [
+                    {"type": "image", "data": "A" * (4 * 1024 * 1024), "raw": b"\x89PNG" * (1024 * 1024)},
+                ],
+            }
+
+    t0 = time.perf_counter()
+    summary = _safe_dump(_HugeInteraction())
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 0.25
+    assert len(summary) <= 1500
+    assert "<bytes len=" in summary
+    assert "<len=4194304>" in summary

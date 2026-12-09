@@ -99,6 +99,18 @@ async def begin_dispatch(
         return None
 
 
+def _is_resumed_generation(
+    output: Optional[NodeOutput],
+    result: Optional[GenerationResult],
+) -> bool:
+    """重启恢复轮询的耗时仅含重启后片段，不计入全链路耗时窗口。"""
+    if output is not None and "resumed" in output.metadata and bool(output.metadata["resumed"]):
+        return True
+    if result is not None and "resumed" in result.metadata and bool(result.metadata["resumed"]):
+        return True
+    return False
+
+
 async def record_dispatch(
     *,
     request: GenerationRequest,
@@ -119,6 +131,18 @@ async def record_dispatch(
     失败路径位于 refund 之前 —— 不得抛出以免跳过退款。
     """
     try:
+        from .latency import record_model_outcome
+
+        resolved_cost = point_cost if point_cost is not None else model.point_cost
+        record_model_outcome(
+            model.name,
+            status=status,
+            elapsed_ms=elapsed_ms,
+            point_cost=resolved_cost,
+            user_id=request.user_id or ctx.billing.user_id or "",
+            is_resumed=_is_resumed_generation(output, result),
+        )
+
         if output is not None and status == "ok":
             await _save_output(output, request.task_type.value)
 

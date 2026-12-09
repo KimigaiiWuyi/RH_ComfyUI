@@ -20,16 +20,17 @@ from __future__ import annotations
 
 from typing import Optional
 
+from fastapi import Request, Response
 from pydantic import BaseModel, ConfigDict
 
 from gsuid_core.logger import logger
 from gsuid_core.app_life import app
 
 from .api import (
-    get_models_by_task,
-    build_model_catalog,
     build_backend_summary,
     estimate_model_points,
+    get_cached_catalog_http_payload,
+    get_cached_latency_http_payload,
 )
 
 # ─────────────────────────── OpenAPI 响应模型 ───────────────────────────
@@ -60,6 +61,15 @@ class ModelInfo(_Base):
     supports_remote_cancel: bool = False
     # channels:[{name, vendor_model, available, supports_cancel, supports_remote_cancel}]
     channels: list[dict] = []
+    # 最近 60 次成功生成耗时截尾均值(毫秒)、失败率、今日活跃与实时拥堵
+    avg_elapsed_ms: int | None = None
+    latency_sample_count: int = 0
+    today_users: int = 0
+    today_calls: int = 0
+    recent_failure_rate: float = 0.0
+    recent_terminal_count: int = 0
+    active_tasks: int = 0
+    congestion_level: str = "idle"
 
 
 class ModelCatalog(_Base):
@@ -85,6 +95,29 @@ class BackendSummary(_Base):
     totals: dict = {}
 
 
+class ModelLatencyItem(_Base):
+    """单个模型的耗时与拥堵指标条目。"""
+
+    avg_elapsed_ms: int | None = None
+    sample_count: int = 0
+    today_users: int = 0
+    today_calls: int = 0
+    recent_failure_rate: float = 0.0
+    recent_terminal_count: int = 0
+    active_tasks: int = 0
+    congestion_level: str = "idle"
+    updated_at: int = 0
+
+
+class ModelLatencyCatalog(_Base):
+    """/models/latency 的返回。"""
+
+    window_size: int = 60
+    today_date: str = ""
+    updated_at: int = 0
+    models: dict[str, ModelLatencyItem] = {}
+
+
 class EstimateResult(_Base):
     """/models/estimate 的返回。"""
 
@@ -99,56 +132,53 @@ class EstimateResult(_Base):
 # ═══════════════════════════════════════════════════════════════════════
 
 
+_CATALOG_CACHE_CONTROL = "public, max-age=5, stale-while-revalidate=30"
+_LATENCY_CACHE_CONTROL = "public, max-age=15, stale-while-revalidate=60"
+
+
+def _if_none_match_matches(request: Request, etag: str) -> bool:
+    if "if-none-match" not in request.headers:
+        return False
+    raw = request.headers["if-none-match"].strip()
+    if raw == "*":
+        return True
+    return any(part.strip() == etag for part in raw.split(","))
+
+
+def _cached_json_response(
+    request: Request,
+    *,
+    body: bytes,
+    etag: str,
+    cache_control: str,
+) -> Response:
+    headers = {"ETag": etag, "Cache-Control": cache_control}
+    if _if_none_match_matches(request, etag):
+        return Response(status_code=304, headers=headers)
+    return Response(content=body, media_type="application/json", headers=headers)
+
+
 @app.get("/api/RH_ComfyUI/models", summary="列出全部模型", tags=["生成引擎/模型清单"], response_model=ModelCatalog)
-async def list_all_models() -> dict[str, object]:
-    """全量模型清单 — 按任务类型分组
-
-    返回结构:
-    ```
-    {
-      "task_types": ["image", "video", "music", "speech"],
-      "task_display": {"image": "图片生成", ...},
-      "total": 12,
-      "available_count": 9,
-      "models": [
-        {
-          "name": "qwen_2512",
-          "display_name": "Qwen 2512",
-          "task_type": "image",
-          "backend": "rh_app",
-          "available": true,
-          "unavailable_reason": null,
-          "point_cost": 2,
-          "priority": 60,
-          "description": "...",
-          "input_schema": {...},
-          "output_schema": {...},
-          "execution_mode": "sync|async_poll",
-          "supports_cancel": true,
-          "supports_remote_cancel": false,
-          "channels": [
-            {"name": "ark", "vendor_model": "...", "available": true,
-             "supports_cancel": true, "supports_remote_cancel": true}
-          ]
-        }
-      ]
-    }
-    ```
-
-    取消字段(引擎与调用方统一契约 — 调用方**必须**据此决定是否展示取消按钮):
-    - ``supports_cancel``: 模型顶层;本进程 ``POST .../tasks/cancel`` 是否允许
-      (有 channels 时 = 任一通道 ``channels[].supports_cancel`` 的 OR)
-    - ``supports_remote_cancel``: 创建上游后是否可远程 DELETE
-      (有 channels 时 = 通道 OR;精确路由读当前通道)
-    - ``channels[]``: 多通道时以**当前选用通道**的 ``supports_*`` 为准
-    - ``rh_app``: 顶层与通道均为 false(只能 resume,不能 cancel)
-    - 引擎 cancel 入口: ``POST /api/RH_ComfyUI/tasks/cancel``(与上述标志一致)
-    """
-    return await build_model_catalog(include_unavailable=True)
+async def list_all_models(request: Request) -> Response:
+    """全量模型清单 — 按任务类型分组(含预编码短 TTL 缓存与 ETag)"""
+    body, etag = await get_cached_catalog_http_payload(None)
+    return _cached_json_response(request, body=body, etag=etag, cache_control=_CATALOG_CACHE_CONTROL)
 
 
-# /models/summary 与 /models/estimate 都必须在 /models/{task_type} 之前注册
+# /models/summary、/models/latency 与 /models/estimate 都必须在 /models/{task_type} 之前注册
 # —— Starlette 按注册顺序匹配,否则它们会被当成 task_type 吃掉。
+@app.get(
+    "/api/RH_ComfyUI/models/latency",
+    summary="各模型近期平均生成耗时",
+    tags=["生成引擎/模型清单"],
+    response_model=ModelLatencyCatalog,
+)
+async def list_model_latencies(request: Request) -> Response:
+    """返回各模型最近 60 次成功生成的截尾平均耗时(纯内存预编码 JSON,零查库)。"""
+    body, etag = get_cached_latency_http_payload()
+    return _cached_json_response(request, body=body, etag=etag, cache_control=_LATENCY_CACHE_CONTROL)
+
+
 @app.get(
     "/api/RH_ComfyUI/models/summary",
     summary="模型可用性摘要",
@@ -308,24 +338,26 @@ async def cancel_running_task(body: CancelTaskBody) -> dict[str, object]:
     tags=["生成引擎/模型清单"],
     response_model=ModelCatalog,
 )
-async def list_models_by_task(task_type: str) -> dict[str, object]:
+async def list_models_by_task(task_type: str, request: Request) -> Response:
     """按任务类型过滤
 
     `task_type` ∈ `image` / `video` / `music` / `speech`,亦接受中文别名
     (如 `图片` / `视频` / `音乐` / `语音` / `tts`)。
     """
-    return await get_models_by_task(task_type, include_unavailable=True)
+    body, etag = await get_cached_catalog_http_payload(task_type)
+    return _cached_json_response(request, body=body, etag=etag, cache_control=_CATALOG_CACHE_CONTROL)
 
 
 logger.info(
     "[rh_models] FastAPI 路由已注册: /api/RH_ComfyUI/models, "
-    "/api/RH_ComfyUI/models/summary, /api/RH_ComfyUI/models/{task_type}, "
-    "/api/RH_ComfyUI/models/estimate"
+    "/api/RH_ComfyUI/models/latency, /api/RH_ComfyUI/models/summary, "
+    "/api/RH_ComfyUI/models/{task_type}, /api/RH_ComfyUI/models/estimate"
 )
 
 
 __all__ = [
     "list_all_models",
+    "list_model_latencies",
     "list_models_by_task",
     "backend_summary",
     "estimate_model_cost",

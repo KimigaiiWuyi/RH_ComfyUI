@@ -103,6 +103,11 @@ class _PriorityGate:
         self._prune_waiters()
         return bool(self._waiters)
 
+    @property
+    def waiting_count(self) -> int:
+        self._prune_waiters()
+        return len(self._waiters)
+
     def reconfigure(self, limit: int, fg_reserved: int) -> bool:
         """原地更新有效上限与前台预留，保留在途计数与等待队列；有效值不变时返回 False。"""
         new_limit = max(1, int(limit))
@@ -429,11 +434,22 @@ def channel_load_snapshot(channel_names: Sequence[str]) -> dict[str, dict[str, i
     return out
 
 
+def channel_waiting_snapshot(channel_names: Sequence[str]) -> dict[str, int]:
+    """供应商当前排队等待数快照（只读，不改动 channel_load_snapshot 既有键集）。"""
+    out: dict[str, int] = {}
+    for name in channel_names:
+        key = _normalize_channel_key(name)
+        entry = _channel_semaphores[key] if key in _channel_semaphores else None
+        out[name] = entry[0].waiting_count if entry is not None else 0
+    return out
+
+
 __all__ = [
     "channel_slot",
     "channel_slot_for_model",
     "channel_has_capacity",
     "channel_load_snapshot",
+    "channel_waiting_snapshot",
     "current_dispatch_priority",
     "dispatch_priority_scope",
 ]

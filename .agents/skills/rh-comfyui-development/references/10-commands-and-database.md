@@ -46,6 +46,8 @@ Agent Mesh 的 AIGC 创作代理,import 即注册,无命令面)。管理类纯 A
 **RHBind — 用户积分**(`Bind` 子类,`point` 默认 20 = `Default_Point`)。
 接口:`add_point()` / `deduct_point()`(初次使用自动建档)。
 计费永远经由 `PointsBillingPolicy` 调它,不要在业务代码直接扣。
+索引与热路径约定：`rhbind (user_id, bot_id)` 建 `ix_rhbind_user_bot` 消除全表扫；
+`RHWalletOperation.apply_in_session` 同事务内单次查 `RHBind` 并仅在桶/档位变化时 flush，禁止在刷新与扣退间重复查表。
 
 **RHComfyuiTaskRecord — 生成流水**(每次 dispatch 一条,分组如下)
 
@@ -75,6 +77,8 @@ Agent Mesh 的 AIGC 创作代理,import 即注册,无命令面)。管理类纯 A
 索引:`rhcomfyuitaskrecord` 的全部索引由本插件 `exec_list` 迁移统一维护,宿主不要在自己的迁移里重复建。
 `ix_rhcomfyuitaskrecord_bot_id_pk (bot_id, id)` 承担宿主按 bot 分区行序翻页读取消费流水
 (统计多列索引无法避开 `ORDER BY id` 临时排序),**非**严格前缀冗余,禁止并入 `exec_list` 末尾的 DROP 清理清单。
+热写/查询红线：`find_running_match` / `merge_vendor_task_id` / `cas_update_point_cost` 禁止 `select(cls)` 拖出 `request_body_json`/`raw_response_json` 宽列；`find_running_match` 以 `coalesce` 锁定 `ix_rhcomfyuitaskrecord_bot_trace`。
+事件循环防卡顿：`safe_json` 对 ASCII base64 走 C 层 `translate` 快路径并导出 `has_large_payload`；`statistics.begin_task`/`record_task` 与 `RetryingAsyncClient.request` 对 ≥64KiB 载荷下沉 `asyncio.to_thread`（重试仅编码一次）；`gemini_image._safe_dump` 先按字段裁剪大 `bytes`/长串再转字符串。
 
 **统计查询**:`statistics.py` 提供按用户/全局的分页查询,供
 `消费记录` / `全员消费记录` 命令与后续报表使用;

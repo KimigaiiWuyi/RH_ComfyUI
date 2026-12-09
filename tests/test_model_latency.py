@@ -1,0 +1,486 @@
+"""模型运行指标滑动窗口、今日活跃统计、拥堵评估、v2 快照与 HTTP 响应缓存测试。"""
+
+from __future__ import annotations
+
+import json
+import asyncio
+from pathlib import Path
+from datetime import datetime, timezone
+
+import pytest
+from sqlmodel import SQLModel
+from fastapi.testclient import TestClient
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+
+from gsuid_core.app_life import app
+from RH_ComfyUI.rh_models import webapi  # noqa: F401
+from RH_ComfyUI.core.schema import NodeOutput, GenerationResult
+from RH_ComfyUI.rh_models.api import invalidate_catalog_http_cache
+from RH_ComfyUI.utils.core.request import OutputType
+from RH_ComfyUI.utils.database.models import RHComfyuiTaskRecord
+from RH_ComfyUI.core.telemetry.latency import (
+    SNAPSHOT_SCHEMA_VERSION,
+    ModelLatencyTracker,
+    beijing_date_str,
+    compute_median_int,
+    compute_failure_rate,
+    model_latency_tracker,
+    compute_trimmed_mean_ms,
+    compute_congestion_level,
+)
+from RH_ComfyUI.core.telemetry.recorder import _is_resumed_generation
+
+
+def test_trimmed_mean_resists_outliers_and_small_windows() -> None:
+    assert compute_trimmed_mean_ms([]) is None
+    assert compute_trimmed_mean_ms([0, -100]) is None
+    assert compute_trimmed_mean_ms([1000, 2000, 3000]) == 2000
+    samples = [500] + [10_000] * 8 + [1_800_000]
+    assert compute_trimmed_mean_ms(samples) == 10_000
+    wide = [100] * 6 + [20_000] * 48 + [900_000] * 6
+    assert compute_trimmed_mean_ms(wide) == 20_000
+
+
+def test_failure_rate_and_congestion_thresholds() -> None:
+    assert compute_failure_rate([]) == 0.0
+    assert compute_failure_rate([True, True, False, True]) == 0.25
+
+    # 样本不足 5 次时不因单次失败误报拥堵
+    assert (
+        compute_congestion_level(
+            active_tasks=1,
+            waiting_tasks=0,
+            load_ratio=0.1,
+            all_circuits_open=False,
+            recent_failure_rate=0.5,
+            recent_terminal_count=2,
+        )
+        == "idle"
+    )
+    # 失败率 >= 10% (样本 >= 5) → busy
+    assert (
+        compute_congestion_level(
+            active_tasks=0,
+            waiting_tasks=0,
+            load_ratio=0.0,
+            all_circuits_open=False,
+            recent_failure_rate=0.15,
+            recent_terminal_count=10,
+        )
+        == "busy"
+    )
+    # 失败率 >= 25% 或排队 >= 2 或全熔断 → congested
+    assert (
+        compute_congestion_level(
+            active_tasks=0,
+            waiting_tasks=0,
+            load_ratio=0.0,
+            all_circuits_open=False,
+            recent_failure_rate=0.30,
+            recent_terminal_count=10,
+        )
+        == "congested"
+    )
+    assert (
+        compute_congestion_level(
+            active_tasks=0,
+            waiting_tasks=2,
+            load_ratio=0.5,
+            all_circuits_open=False,
+            recent_failure_rate=0.0,
+            recent_terminal_count=0,
+        )
+        == "congested"
+    )
+    assert (
+        compute_congestion_level(
+            active_tasks=0,
+            waiting_tasks=0,
+            load_ratio=0.0,
+            all_circuits_open=True,
+            recent_failure_rate=0.0,
+            recent_terminal_count=0,
+        )
+        == "congested"
+    )
+
+
+def test_sliding_window_today_users_failure_rate_and_midnight_rollover() -> None:
+    day1_ts = int(datetime(2026, 12, 9, 10, 0, 0, tzinfo=timezone.utc).timestamp())
+    day2_ts = int(datetime(2026, 12, 10, 10, 0, 0, tzinfo=timezone.utc).timestamp())
+
+    tracker = ModelLatencyTracker(window_size=60, flush_interval_sec=3600.0)
+    tracker.reset_for_tests(today_date=beijing_date_str(day1_ts))
+
+    # 同一用户重复调用应去重;cancelled 记入今日调用但不拉高失败率
+    tracker.record_outcome("demo_model", status="ok", elapsed_ms=10_000, user_id="u_1", now_ts=day1_ts)
+    tracker.record_outcome("demo_model", status="ok", elapsed_ms=20_000, user_id="u_1", now_ts=day1_ts + 5)
+    tracker.record_outcome("demo_model", status="failed", elapsed_ms=500, user_id="u_2", now_ts=day1_ts + 10)
+    tracker.record_outcome("demo_model", status="cancelled", elapsed_ms=300, user_id="u_3", now_ts=day1_ts + 15)
+
+    summary = tracker.get_summary("demo_model", now_ts=day1_ts + 20)
+    assert summary is not None
+    assert summary["avg_elapsed_ms"] == 15_000
+    assert summary["sample_count"] == 2
+    assert summary["today_users"] == 3
+    assert summary["today_calls"] == 4
+    assert summary["recent_terminal_count"] == 3
+    assert summary["recent_failure_rate"] == round(1 / 3, 4)
+
+    # 跨过北京零点：今日人数与调用归零，但 60 次耗时与失败率窗口保留
+    next_day = tracker.get_summary("demo_model", now_ts=day2_ts)
+    assert next_day is not None
+    assert next_day["today_users"] == 0
+    assert next_day["today_calls"] == 0
+    assert next_day["avg_elapsed_ms"] == 15_000
+    assert next_day["recent_terminal_count"] == 3
+
+
+def test_v2_snapshot_roundtrip_v1_compat_and_stale_pruning(tmp_path: Path) -> None:
+    snap_path = tmp_path / "model_latency_snapshot.json"
+
+    async def _run() -> None:
+        now = int(datetime(2026, 12, 9, 12, 0, 0, tzinfo=timezone.utc).timestamp())
+        old = now - 60 * 86400
+        writer = ModelLatencyTracker(window_size=60, stale_retention_days=30)
+        writer.reset_for_tests(snapshot_path=snap_path, today_date=beijing_date_str(now))
+        writer.record_outcome("active_model", status="ok", elapsed_ms=12_000, user_id="alice", now_ts=now)
+        writer.record_outcome("active_model", status="failed", elapsed_ms=800, user_id="bob", now_ts=now)
+        writer.record_outcome("retired_model", status="ok", elapsed_ms=5_000, user_id="carol", now_ts=old)
+        writer.set_active_models_provider(lambda: frozenset({"active_model"}))
+
+        assert await writer.flush(force=True, now_ts=now) is True
+        assert snap_path.is_file()
+        assert writer.is_dirty is False
+
+        raw = json.loads(snap_path.read_text(encoding="utf-8"))
+        assert raw["version"] == SNAPSHOT_SCHEMA_VERSION
+        assert "active_model" in raw["models"]
+        assert "retired_model" not in raw["models"]
+        # 磁盘不落明文 user_id
+        assert "alice" not in snap_path.read_text(encoding="utf-8")
+
+        # 同日重启：v2 快照热恢复返回 True（零查库），去重集合精确保持
+        reader = ModelLatencyTracker(window_size=60)
+        reader.reset_for_tests(snapshot_path=snap_path, today_date=beijing_date_str(now))
+        assert await reader.load_snapshot(now_ts=now) is True
+        s = reader.get_summary("active_model", now_ts=now)
+        assert s is not None
+        assert s["avg_elapsed_ms"] == 12_000
+        assert s["today_users"] == 2
+        assert s["recent_failure_rate"] == 0.5
+        # 重启后老用户再次调用不重复增加 today_users
+        reader.record_outcome("active_model", status="ok", elapsed_ms=14_000, user_id="alice", now_ts=now + 10)
+        s2 = reader.get_summary("active_model", now_ts=now + 10)
+        assert s2 is not None
+        assert s2["today_users"] == 2
+        assert s2["today_calls"] == 3
+
+        # 兼容旧版 v1 快照：先恢复历史耗时，但返回 False 触发一次性补齐升级
+        v1_payload = {
+            "version": 1,
+            "window_size": 60,
+            "updated_at": now,
+            "models": {"legacy_m": {"samples": [9000, 11000], "updated_at": now}},
+        }
+        snap_path.write_text(json.dumps(v1_payload), encoding="utf-8")
+        upgrader = ModelLatencyTracker(window_size=60)
+        upgrader.reset_for_tests(snapshot_path=snap_path, today_date=beijing_date_str(now))
+        assert await upgrader.load_snapshot(now_ts=now) is False
+        assert upgrader.get_avg_and_count("legacy_m") == (10_000, 2)
+
+        # 损坏快照返回 False
+        snap_path.write_text("{not-valid-json", encoding="utf-8")
+        broken = ModelLatencyTracker(window_size=60)
+        broken.reset_for_tests(snapshot_path=snap_path, today_date=beijing_date_str(now))
+        assert await broken.load_snapshot(now_ts=now) is False
+
+    asyncio.run(_run())
+
+
+def test_cold_backfill_populates_latency_failure_rate_and_today_users(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db_file = tmp_path / "latency_test.db"
+    snap_path = tmp_path / "model_latency_snapshot.json"
+
+    async def _run() -> None:
+        engine = create_async_engine(f"sqlite+aiosqlite:///{db_file.as_posix()}")
+        async with engine.begin() as conn:
+            await conn.run_sync(SQLModel.metadata.create_all)
+        maker = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+
+        now_dt = datetime(2026, 12, 9, 10, 0, 0, tzinfo=timezone.utc)
+        yesterday_dt = datetime(2026, 12, 8, 10, 0, 0, tzinfo=timezone.utc)
+        now_ts = int(now_dt.timestamp())
+
+        async with maker() as session:
+            rows = [
+                # 昨日成功记录：进耗时与稳定窗口，不计今日人数
+                RHComfyuiTaskRecord(
+                    user_id="old_u",
+                    task_type="image",
+                    task_name="model_a",
+                    status="ok",
+                    elapsed_ms=10_000,
+                    created_at=yesterday_dt,
+                ),
+                # 今日记录：u1 成功、u2 失败、u1 取消
+                RHComfyuiTaskRecord(
+                    user_id="u1",
+                    task_type="image",
+                    task_name="model_a",
+                    status="ok",
+                    elapsed_ms=20_000,
+                    created_at=now_dt,
+                ),
+                RHComfyuiTaskRecord(
+                    user_id="u2",
+                    task_type="image",
+                    task_name="model_a",
+                    status="failed",
+                    elapsed_ms=500,
+                    created_at=now_dt,
+                ),
+                RHComfyuiTaskRecord(
+                    user_id="u1",
+                    task_type="image",
+                    task_name="model_a",
+                    status="cancelled",
+                    elapsed_ms=300,
+                    created_at=now_dt,
+                ),
+                RHComfyuiTaskRecord(
+                    user_id="u3",
+                    task_type="video",
+                    task_name="model_b",
+                    status="ok",
+                    elapsed_ms=45_000,
+                    created_at=now_dt,
+                ),
+            ]
+            session.add_all(rows)
+            await session.commit()
+
+        from gsuid_core.utils.database import base_models
+
+        monkeypatch.setattr(base_models, "async_maker", maker)
+        monkeypatch.setattr(base_models, "read_async_maker", maker, raising=False)
+
+        tracker = ModelLatencyTracker(window_size=10, flush_interval_sec=3600.0)
+        tracker.reset_for_tests(snapshot_path=snap_path, today_date=beijing_date_str(now_ts))
+        # 启动后回填前已产生的实时样本
+        tracker.record_outcome("model_a", status="ok", elapsed_ms=30_000, user_id="u4", now_ts=now_ts + 5)
+
+        merged = await tracker.backfill_from_database(
+            target_models=frozenset({"model_a", "model_b"}),
+            page_size=2,
+            max_scan_rows=100,
+            now_ts=now_ts + 10,
+        )
+        assert merged == 2
+        sa = tracker.get_summary("model_a", now_ts=now_ts + 10)
+        assert sa is not None
+        # 耗时样本：[10_000, 20_000, 30_000] → 均值 20_000
+        assert sa["avg_elapsed_ms"] == 20_000
+        assert sa["sample_count"] == 3
+        # 终态 ok/failed：3 ok + 1 failed → 25%
+        assert sa["recent_terminal_count"] == 4
+        assert sa["recent_failure_rate"] == 0.25
+        # 今日去重用户：u1, u2, u4（old_u 属昨日不计）→ 3 人，今日调用 4 次
+        assert sa["today_users"] == 3
+        assert sa["today_calls"] == 4
+        assert snap_path.is_file()
+
+        await engine.dispose()
+
+    asyncio.run(_run())
+
+
+def test_v1_upgrade_backfill_replaces_provisional_without_duplication(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    snap_path = tmp_path / "v1_upgrade.json"
+    snap_path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "window_size": 10,
+                "updated_at": 1_700_000_000,
+                "models": {
+                    "model_a": {"samples": [10_000, 20_000], "updated_at": 1_700_000_000},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    async def _run() -> None:
+        engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+        async with engine.begin() as conn:
+            await conn.run_sync(SQLModel.metadata.create_all)
+        maker = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+
+        now_ts = int(datetime.now(timezone.utc).timestamp())
+        now_dt = datetime.fromtimestamp(now_ts)
+        async with maker() as session:
+            session.add_all(
+                [
+                    RHComfyuiTaskRecord(
+                        user_id="u1",
+                        task_type="image",
+                        task_name="model_a",
+                        status="ok",
+                        elapsed_ms=10_000,
+                        point_cost=80,
+                        created_at=now_dt,
+                    ),
+                    RHComfyuiTaskRecord(
+                        user_id="u2",
+                        task_type="image",
+                        task_name="model_a",
+                        status="ok",
+                        elapsed_ms=20_000,
+                        point_cost=120,
+                        created_at=now_dt,
+                    ),
+                ]
+            )
+            await session.commit()
+
+        from gsuid_core.utils.database import base_models
+
+        monkeypatch.setattr(base_models, "async_maker", maker)
+        monkeypatch.setattr(base_models, "read_async_maker", maker, raising=False)
+
+        tracker = ModelLatencyTracker(window_size=10, flush_interval_sec=3600.0)
+        tracker.reset_for_tests(snapshot_path=snap_path, today_date=beijing_date_str(now_ts))
+        loaded = await tracker.load_snapshot(now_ts=now_ts)
+        assert loaded is False
+        # 回填前临时恢复旧样本，回填后按 DB 基线替换而非翻倍成 4 条
+        merged = await tracker.backfill_from_database(
+            target_models=frozenset({"model_a"}),
+            page_size=10,
+            max_scan_rows=100,
+            now_ts=now_ts + 5,
+        )
+        assert merged == 1
+        sa = tracker.get_summary("model_a", now_ts=now_ts + 5)
+        assert sa is not None
+        assert sa["sample_count"] == 2
+        assert sa["avg_elapsed_ms"] == 15_000
+        assert sa["point_cost_sample_count"] == 2
+        assert sa["avg_point_cost"] == 100
+        assert sa["median_point_cost"] == 100
+        assert sa["today_users"] == 2
+        await engine.dispose()
+
+    asyncio.run(_run())
+
+
+def test_compute_median_int_and_point_cost_window() -> None:
+    assert compute_median_int([]) is None
+    assert compute_median_int([0, -5]) is None
+    assert compute_median_int([100]) == 100
+    assert compute_median_int([10, 50, 200]) == 50
+    assert compute_median_int([10, 20, 40, 200]) == 30
+
+    tracker = ModelLatencyTracker(window_size=5, flush_interval_sec=3600.0)
+    tracker.reset_for_tests(snapshot_path=None)
+    # 实耗积分样本：20, 30, 40, 100（失败单不计入实耗）
+    tracker.record_outcome("m_cost", status="ok", elapsed_ms=10_000, point_cost=20, user_id="u1")
+    tracker.record_outcome("m_cost", status="ok", elapsed_ms=12_000, point_cost=30, user_id="u2")
+    tracker.record_outcome("m_cost", status="failed", elapsed_ms=1_000, point_cost=999, user_id="u3")
+    tracker.record_outcome("m_cost", status="ok", elapsed_ms=14_000, point_cost=40, user_id="u4")
+    tracker.record_outcome("m_cost", status="ok", elapsed_ms=16_000, point_cost=100, user_id="u5")
+
+    s = tracker.get_summary("m_cost")
+    assert s is not None
+    assert s["point_cost_sample_count"] == 4
+    assert s["avg_point_cost"] == round((20 + 30 + 40 + 100) / 4)
+    assert s["median_point_cost"] == 35
+
+
+def test_resumed_generation_is_excluded_from_latency() -> None:
+    out_normal = NodeOutput(output_type="image", data=b"x", metadata={})
+    out_resumed = NodeOutput(output_type="image", data=b"x", metadata={"resumed": True})
+    res_resumed = GenerationResult(output_type=OutputType.VIDEO, data=b"x", metadata={"resumed": True})
+
+    assert _is_resumed_generation(out_normal, None) is False
+    assert _is_resumed_generation(out_resumed, None) is True
+    assert _is_resumed_generation(out_normal, res_resumed) is True
+
+
+def test_http_latency_and_catalog_expose_metrics_and_congestion(tmp_path: Path) -> None:
+    from RH_ComfyUI.models import discover_builtin_models
+    from RH_ComfyUI.utils.backends import init_backends
+    from RH_ComfyUI.core.routing.registry import model_registry
+
+    snap = tmp_path / "http_latency.json"
+    model_latency_tracker.reset_for_tests(snapshot_path=snap)
+    invalidate_catalog_http_cache()
+    init_backends()
+    discover_builtin_models()
+    try:
+        # 造出 6 次终态其中 2 次失败（33.3% 失败率 ≥ 25% → congested）
+        for i, cost in enumerate((80, 100, 120, 180)):
+            model_latency_tracker.record_outcome(
+                "gpt-image-2",
+                status="ok",
+                elapsed_ms=16_000,
+                point_cost=cost,
+                user_id=f"u{i}",
+            )
+        for i in range(2):
+            model_latency_tracker.record_outcome("gpt-image-2", status="failed", elapsed_ms=500, user_id=f"f{i}")
+        invalidate_catalog_http_cache()
+
+        client = TestClient(app)
+
+        r1 = client.get("/api/RH_ComfyUI/models/latency")
+        assert r1.status_code == 200
+        body1 = r1.json()
+        assert body1["window_size"] == 60
+        m_lat = body1["models"]["gpt-image-2"]
+        assert m_lat["avg_elapsed_ms"] == 16_000
+        assert m_lat["sample_count"] == 4
+        assert m_lat["avg_point_cost"] == 120
+        assert m_lat["median_point_cost"] == 110
+        assert m_lat["point_cost_sample_count"] == 4
+        assert m_lat["today_users"] == 6
+        assert m_lat["today_calls"] == 6
+        assert m_lat["recent_terminal_count"] == 6
+        assert m_lat["recent_failure_rate"] == round(2 / 6, 4)
+        assert m_lat["congestion_level"] == "congested"
+        etag1 = r1.headers["etag"]
+
+        r2 = client.get("/api/RH_ComfyUI/models/latency", headers={"If-None-Match": etag1})
+        assert r2.status_code == 304
+
+        c1 = client.get("/api/RH_ComfyUI/models")
+        assert c1.status_code == 200
+        gpt_entries = [m for m in c1.json()["models"] if m["name"] == "gpt-image-2"]
+        assert len(gpt_entries) == 1
+        entry = gpt_entries[0]
+        assert entry["avg_elapsed_ms"] == 16_000
+        assert entry["avg_point_cost"] == 120
+        assert entry["median_point_cost"] == 110
+        assert entry["point_cost_sample_count"] == 4
+        assert entry["today_users"] == 6
+        assert entry["recent_failure_rate"] == round(2 / 6, 4)
+        assert entry["congestion_level"] == "congested"
+
+        c_etag = c1.headers["etag"]
+        c2 = client.get("/api/RH_ComfyUI/models", headers={"If-None-Match": c_etag})
+        assert c2.status_code == 304
+
+        model_registry.unregister("gpt-image-2")
+        c3 = client.get("/api/RH_ComfyUI/models", headers={"If-None-Match": c_etag})
+        assert c3.status_code == 200
+        assert all(m["name"] != "gpt-image-2" for m in c3.json()["models"])
+    finally:
+        model_registry.clear()
+        model_latency_tracker.reset_for_tests(snapshot_path=None)
+        invalidate_catalog_http_cache()

@@ -33,6 +33,17 @@ _MODEL_ENTRY_GOLDEN: dict[str, type] = {
     "catalog_group": str,
     "supports_cancel": bool,
     "supports_remote_cancel": bool,
+    "avg_elapsed_ms": type(None),  # Optional[int], 默认 None
+    "latency_sample_count": int,
+    "avg_point_cost": type(None),  # Optional[int], 默认 None
+    "median_point_cost": type(None),  # Optional[int], 默认 None
+    "point_cost_sample_count": int,
+    "today_users": int,
+    "today_calls": int,
+    "recent_failure_rate": float,
+    "recent_terminal_count": int,
+    "active_tasks": int,
+    "congestion_level": str,
 }
 
 
@@ -60,6 +71,37 @@ def test_model_entry_optional_fields_accept_str():
     ).to_dict()
     assert isinstance(entry["backend_model"], str)
     assert isinstance(entry["unavailable_reason"], str)
+
+
+def test_model_entry_latency_fields_accept_int():
+    entry = ModelEntry(
+        name="m",
+        display_name="M",
+        task_type="image",
+        backend="b",
+        avg_elapsed_ms=14200,
+        latency_sample_count=12,
+        avg_point_cost=104,
+        median_point_cost=102,
+        point_cost_sample_count=12,
+        today_users=25,
+        today_calls=88,
+        recent_failure_rate=0.05,
+        recent_terminal_count=20,
+        active_tasks=3,
+        congestion_level="busy",
+    ).to_dict()
+    assert entry["avg_elapsed_ms"] == 14200
+    assert entry["latency_sample_count"] == 12
+    assert entry["avg_point_cost"] == 104
+    assert entry["median_point_cost"] == 102
+    assert entry["point_cost_sample_count"] == 12
+    assert entry["today_users"] == 25
+    assert entry["today_calls"] == 88
+    assert entry["recent_failure_rate"] == 0.05
+    assert entry["recent_terminal_count"] == 20
+    assert entry["active_tasks"] == 3
+    assert entry["congestion_level"] == "busy"
 
 
 def test_channels_item_contract():

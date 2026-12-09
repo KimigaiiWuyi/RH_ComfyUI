@@ -6,17 +6,18 @@
 
 ## 16.1 端点总览
 
-四个 GET 端点,**全部无需鉴权**(`/api/RH_ComfyUI/models/*` 路径,框架 `core_config.ENABLE_HTTP=True` 时挂载):
+五个 GET 端点,**全部无需鉴权**(`/api/RH_ComfyUI/models/*` 路径,框架 `core_config.ENABLE_HTTP=True` 时挂载):
 
 | 端点 | 用途 | 实现位置 |
 |---|---|---|
-| `GET /api/RH_ComfyUI/models` | 全量模型清单(按任务类型分组) | `rh_models/webapi.py:list_all_models` |
+| `GET /api/RH_ComfyUI/models` | 全量模型清单(按任务类型分组,带短 TTL 预编码缓存与 ETag) | `rh_models/webapi.py:list_all_models` |
+| `GET /api/RH_ComfyUI/models/latency` | 各模型最近 60 次成功生成截尾平均耗时(纯内存预编码 JSON + ETag) | `rh_models/webapi.py:list_model_latencies` |
 | `GET /api/RH_ComfyUI/models/summary` | 后端可用性摘要(总览面板) | `rh_models/webapi.py:backend_summary` |
 | `GET /api/RH_ComfyUI/models/{task_type}` | 按 task_type 过滤(image/video/music/speech/asr) | `rh_models/webapi.py:list_models_by_task` |
 | `GET /api/RH_ComfyUI/models/estimate` | 估算某模型在指定参数下的积分消耗 | `rh_models/webapi.py:estimate_model_cost` |
 
-**注册顺序很重要**:`summary` 和 `estimate` 必须在 `{task_type}` 之前注册,
-否则 Starlette 按注册顺序匹配,这两个字面路径会被 `{task_type}` 通配吃掉。
+**注册顺序很重要**:`latency`、`summary` 和 `estimate` 必须在 `{task_type}` 之前注册,
+否则 Starlette 按注册顺序匹配,这些字面路径会被 `{task_type}` 通配吃掉。
 详见 `webapi.py:128` 处的注释。
 
 ## 16.2 `/models` 全量清单
@@ -67,6 +68,17 @@
       "max_input_images": 10,
       "supports_cancel": true,
       "supports_remote_cancel": true,
+      "avg_elapsed_ms": 18500,
+      "latency_sample_count": 60,
+      "avg_point_cost": 63,
+      "median_point_cost": 62,
+      "point_cost_sample_count": 60,
+      "today_users": 128,
+      "today_calls": 420,
+      "recent_failure_rate": 0.0333,
+      "recent_terminal_count": 60,
+      "active_tasks": 2,
+      "congestion_level": "idle",
       "card": {...}
     }
   ]

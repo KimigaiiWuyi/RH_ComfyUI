@@ -3,6 +3,7 @@
 | 文件 | 内容 |
 |---|---|
 | `recorder.py` | `record_dispatch()` — 调度器侧统计封装:产物落盘 OUTPUT_PATH + `record_task()` 落库,补 `entry_point` / `channel` 两个维度 |
+| `latency.py` | `ModelLatencyTracker` — 模型最近 60 次成功耗时内存滑动窗口、截尾均值、本地原子快照与冷启动只读回填 |
 
 落库表为 `utils/database/models.py` 的 `RHComfyuiTaskRecord`
 (user_id / task_type / model_name / prompt / point_cost / status / entry_point / channel 等)。

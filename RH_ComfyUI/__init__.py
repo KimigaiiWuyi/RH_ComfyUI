@@ -1,7 +1,7 @@
 """RH_ComfyUI — AIGC 统一生成插件"""
 
 from gsuid_core.sv import Plugins
-from gsuid_core.server import on_core_start
+from gsuid_core.server import on_core_start, on_core_shutdown
 
 Plugins(
     name="RH_ComfyUI",
@@ -80,14 +80,26 @@ async def init_pipeline_system() -> None:
     register_rh_aigc_agent()
     register_resync_hook("rh_aigc_agent", register_rh_aigc_agent)
 
+    from .rh_models.api import invalidate_catalog_http_cache
+
+    register_resync_hook("model_catalog_cache", invalidate_catalog_http_cache)
+
     from gsuid_core.logger import logger
 
+    from .core.routing.registry import model_registry
     from .utils.database.models import RHComfyuiTaskRecord
+    from .core.telemetry.latency import model_latency_tracker
 
     # 5. 触发统计模块加载(语法/import 错误在启动期立即暴露,优于运行时爆炸)
     from .utils.database.statistics import record_task
 
     _ = (record_task, RHComfyuiTaskRecord)
+
+    def _active_model_names() -> frozenset[str]:
+        return frozenset(m.name for m in model_registry.all_models())
+
+    model_latency_tracker.set_active_models_provider(_active_model_names)
+    await model_latency_tracker.initialize_on_start(active_models=_active_model_names())
 
     from .utils.database.key_prefix_backfill import schedule_key_prefix_backfill
 
@@ -97,3 +109,11 @@ async def init_pipeline_system() -> None:
         f"[RHComfyUI] 初始化完成: {len(pipeline_registry.all_pipelines())} 个 Pipeline, "
         f"{len(registry.all())} 个 Backend, {model_count} 个模型, 统计模块已就绪"
     )
+
+
+@on_core_shutdown
+async def shutdown_pipeline_system() -> None:
+    """优雅关机:把内存中尚未落盘的模型耗时窗口原子写盘。"""
+    from .core.telemetry.latency import model_latency_tracker
+
+    await model_latency_tracker.shutdown_flush()

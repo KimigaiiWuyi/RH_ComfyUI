@@ -27,6 +27,11 @@ class ChannelExtensionRegistry:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._bindings: dict[str, list[ChannelBinding]] = {}
+        self._version: int = 0
+
+    @property
+    def version(self) -> int:
+        return self._version
 
     def register_binding(
         self,
@@ -49,9 +54,11 @@ class ChannelExtensionRegistry:
                 if old.vendor_model == vendor_model and old.channel.weight == channel.weight:
                     return False
                 existing[i] = binding
+                self._version += 1
                 logger.debug(f"[ChannelRegistry] 覆盖 {model_name}/{channel.name} vendor={vendor_model or '-'}")
                 return True
             existing.append(binding)
+            self._version += 1
         logger.debug(f"[ChannelRegistry] 追加 {model_name}/{channel.name} vendor={vendor_model or '-'}")
         return True
 
@@ -64,12 +71,17 @@ class ChannelExtensionRegistry:
         with self._lock:
             existing = self._bindings.get(model_name)
             if existing:
+                before = len(existing)
                 existing[:] = [b for b in existing if b.channel.name != channel_name]
+                if len(existing) != before:
+                    self._version += 1
 
     def clear(self) -> None:
         """清空(仅供测试用)。"""
         with self._lock:
-            self._bindings.clear()
+            if self._bindings:
+                self._bindings.clear()
+                self._version += 1
 
 
 channel_registry = ChannelExtensionRegistry()

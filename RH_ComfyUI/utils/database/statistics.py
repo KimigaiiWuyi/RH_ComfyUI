@@ -10,6 +10,7 @@ dispatch / execute_generation 的失败路径都调 record_task;写库失败仅�
 from __future__ import annotations
 
 import json
+import asyncio
 from typing import TYPE_CHECKING, Any, Optional
 from pathlib import Path
 from datetime import datetime, timezone
@@ -18,7 +19,7 @@ from dataclasses import dataclass
 from gsuid_core.logger import logger
 
 from ..core.request import TaskType
-from ..core.safe_json import dump_body
+from ..core.safe_json import dump_body, has_large_payload
 
 if TYPE_CHECKING:
     from ..core.request import GenerationResult, GenerationRequest
@@ -190,6 +191,18 @@ def _merged_extra_json(request: "GenerationRequest") -> str:
     return _safe_json_dumps(merged_params, EXTRA_PARAMS_MAX_BYTES)
 
 
+async def _dump_body_async(body: Any) -> str:
+    if has_large_payload(body):
+        return await asyncio.to_thread(dump_body, body)
+    return dump_body(body)
+
+
+async def _safe_json_dumps_async(obj: Any, max_bytes: int) -> str:
+    if has_large_payload(obj):
+        return await asyncio.to_thread(_safe_json_dumps, obj, max_bytes)
+    return _safe_json_dumps(obj, max_bytes)
+
+
 def _build_common_insert_kwargs(
     *,
     request: "GenerationRequest",
@@ -199,17 +212,16 @@ def _build_common_insert_kwargs(
     trace_id: str,
     entry_point: str,
     backend_key_prefix: str,
-    request_body: Optional[dict[str, Any]],
     status: str,
     elapsed_ms: Optional[int],
     point_cost: int,
+    request_body_json: str,
     error: Optional[str] = None,
     raw_json: str = "",
     saved_files_json: str = "",
 ) -> dict[str, Any]:
     core = _extract_core_params(request)
     provider, model_id = _resolve_provider_model(node)
-    request_body_json = dump_body(request_body if request_body is not None else request)
     return {
         "user_id": _resolve_user_id(request),
         "bot_id": bot_id[:64] if bot_id else "",
@@ -296,6 +308,7 @@ async def begin_task(
                     vendor_channel=vendor_channel,
                 )
 
+        body_json = await _dump_body_async(request_body if request_body is not None else request)
         kwargs = _build_common_insert_kwargs(
             request=request,
             node=node,
@@ -304,10 +317,10 @@ async def begin_task(
             trace_id=trace_id or (request.trace_id or ""),
             entry_point=entry_point,
             backend_key_prefix="",
-            request_body=request_body,
             status=RHComfyuiTaskStatus.RUNNING.value,
             elapsed_ms=0,
             point_cost=point_cost if point_cost else int(node.point_cost or 0),
+            request_body_json=body_json,
         )
         record_id = await RHComfyuiTaskRecord.insert_task_record(**kwargs)
         # running 行不标脏 stats：合计/榜单看终态；begin 每次 invalidate
@@ -395,7 +408,7 @@ async def record_task(
 
         # result.raw 优先(Seedance 等已脱敏);否则用本次请求里记下的厂商回包
         raw_payload = result.raw if result is not None and result.raw else get_vendor_raw()
-        raw_json = _safe_json_dumps(raw_payload, RAW_RESPONSE_MAX_BYTES) if raw_payload else ""
+        raw_json = await _safe_json_dumps_async(raw_payload, RAW_RESPONSE_MAX_BYTES) if raw_payload else ""
 
         saved_files_json = ""
         if result is not None and result.metadata:
@@ -411,7 +424,7 @@ async def record_task(
         error_msg = _truncate_str(error or "", ERROR_MESSAGE_MAX_CHARS)
 
         wire_prompt, wire_body = _resolve_wire_for_record(request=request, request_body=request_body, result=result)
-        request_body_json = dump_body(wire_body)
+        request_body_json = await _dump_body_async(wire_body)
         prompt_final = _truncate_str(wire_prompt or "", 4000)
 
         # 优先 UPDATE 已有 running 行
@@ -454,17 +467,15 @@ async def record_task(
             trace_id=trace_id or (request.trace_id or ""),
             entry_point=entry_point,
             backend_key_prefix=backend_key_prefix,
-            request_body=wire_body if isinstance(wire_body, dict) else request_body,
             status=status,
             elapsed_ms=elapsed_ms,
             point_cost=cost,
             error=error,
             raw_json=raw_json,
             saved_files_json=saved_files_json,
+            request_body_json=request_body_json,
         )
-        # 覆盖为最终 wire prompt / body( _build 仍可能用入参 )
         kwargs["prompt"] = prompt_final
-        kwargs["request_body_json"] = request_body_json
         new_id: int = await RHComfyuiTaskRecord.insert_task_record(**kwargs)
         try:
             from .stats_cache import invalidate_stats_cache

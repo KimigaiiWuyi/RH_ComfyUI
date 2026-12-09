@@ -38,3 +38,14 @@ def test_task_type_endpoint_still_works(client):
     body = r.json()
     assert "task_types" in body
     assert "image" in body["task_types"]
+
+
+def test_latency_endpoint_not_shadowed_by_task_type(client):
+    """GET /models/latency 必须命中独立端点,不被 {task_type} 通配吃掉。"""
+    r = client.get("/api/RH_ComfyUI/models/latency")
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert "error" not in body
+    assert body["window_size"] == 60
+    assert isinstance(body["models"], dict)
+    assert "etag" in r.headers

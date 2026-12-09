@@ -13,8 +13,15 @@ from pathlib import Path
 
 # data URL 的 payload 只保留类型和长度/摘要,避免图片/音频内容进入日志或数据库。
 _DATA_URL_RE = re.compile(r"^(data:[\w./+\-]+;base64,)([A-Za-z0-9+/=\s]+)$", re.IGNORECASE)
-_BARE_B64_RE = re.compile(r"^[A-Za-z0-9+/=]+$")
+_DATA_URL_PREFIX_RE = re.compile(r"^data:[\w./+\-]+;base64,$", re.IGNORECASE)
+_DATA_URL_SEP = ";base64,"
 _BARE_B64_THRESHOLD = 256
+_MASKED_MAX_LEN = 256
+_ASCII_WHITESPACE = (" ", "\t", "\r", "\n", "\v", "\f")
+_B64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/="
+_WS_STRIP_TABLE = str.maketrans("", "", "".join(_ASCII_WHITESPACE))
+_NON_B64_TABLE = str.maketrans("", "", _B64_ALPHABET)
+_NON_B64_WS_TABLE = str.maketrans("", "", _B64_ALPHABET + "".join(_ASCII_WHITESPACE))
 
 # 这些字段即使内容较短也按 base64 处理。短 base64 图片在长度阈值之下时,
 # 不能因为看起来像普通字符串而被写进任务统计表。
@@ -45,6 +52,14 @@ _MASKED_DATA_URL_RE = re.compile(
 
 def _base64_token(payload: str) -> str:
     """脱敏占位形如 ``<base64://{sha10}#{len}>``。"""
+    if payload.isascii():
+        # C 层 translate 替代整串正则，避免 10-30MB base64 阻塞事件循环。
+        if any(ws in payload for ws in _ASCII_WHITESPACE):
+            compact = payload.translate(_WS_STRIP_TABLE)
+        else:
+            compact = payload
+        digest = hashlib.sha256(compact.encode("ascii")).hexdigest()[:10]
+        return f"<base64://{digest}#{len(compact)}>"
     compact = re.sub(r"\s+", "", payload)
     digest = hashlib.sha256(compact.encode("ascii", errors="ignore")).hexdigest()[:10]
     return f"<base64://{digest}#{len(compact)}>"
@@ -70,20 +85,43 @@ def _is_image_payload_field(name: str | None) -> bool:
     return bool(normalized) and normalized in _IMAGE_PAYLOAD_FIELDS
 
 
+def _match_data_url(value: str) -> tuple[str, str] | None:
+    if len(value) <= 13 or value[:5].lower() != "data:":
+        return None
+    # 头部仅扫描前 128 字符，避开整串正则回溯。
+    sep = value[:128].lower().find(_DATA_URL_SEP, 5)
+    if sep < 0:
+        return None
+    prefix = value[: sep + len(_DATA_URL_SEP)]
+    if _DATA_URL_PREFIX_RE.fullmatch(prefix) is None:
+        return None
+    payload = value[sep + len(_DATA_URL_SEP) :]
+    if not payload:
+        return None
+    if payload.isascii():
+        return (prefix, payload) if not payload.translate(_NON_B64_WS_TABLE) else None
+    match = _DATA_URL_RE.match(value)
+    return (match.group(1), match.group(2)) if match is not None else None
+
+
+def _is_bare_base64(value: str) -> bool:
+    return bool(value) and value.isascii() and not value.translate(_NON_B64_TABLE)
+
+
 def _mask_base64_string(value: str, *, field_name: str | None = None, force: bool = False) -> str:
     """替换字符串中的 base64 内容,保留非媒体文本原样。"""
-    if _MASKED_BASE64_RE.fullmatch(value) or _MASKED_BYTES_RE.fullmatch(value) or _MASKED_DATA_URL_RE.fullmatch(value):
+    if len(value) <= _MASKED_MAX_LEN and (
+        _MASKED_BASE64_RE.fullmatch(value) or _MASKED_BYTES_RE.fullmatch(value) or _MASKED_DATA_URL_RE.fullmatch(value)
+    ):
         return value
-    match = _DATA_URL_RE.match(value)
-    if match:
-        prefix, payload = match.groups()
+    matched = _match_data_url(value)
+    if matched is not None:
+        prefix, payload = matched
         return f"{prefix}{_base64_token(payload)}"
     if force:
         return _base64_token(value)
-    bare = _BARE_B64_RE.fullmatch(value) is not None
-    if bare and _is_image_payload_field(field_name) and len(value) >= _IMAGE_BARE_B64_MIN:
-        return _base64_token(value)
-    if bare and len(value) >= _BARE_B64_THRESHOLD:
+    min_len = _IMAGE_BARE_B64_MIN if _is_image_payload_field(field_name) else _BARE_B64_THRESHOLD
+    if len(value) >= min_len and _is_bare_base64(value):
         return _base64_token(value)
     return value
 
@@ -164,9 +202,54 @@ def mask_body(body: Any) -> Any:
     return _normalize(body, seen=set())
 
 
+_SMALL_SCALAR_TYPES = (
+    type(None),
+    bool,
+    int,
+    float,
+    Path,
+    _datetime.datetime,
+    _datetime.date,
+    _datetime.time,
+    enum.Enum,
+)
+
+
+def has_large_payload(node: Any, *, threshold: int = 65536, max_nodes: int = 512) -> bool:
+    """有界估算嵌套载荷是否含大字符串/字节，决定是否下沉到工作线程处理。"""
+    total = 0
+    visited = 0
+    stack: list[Any] = [node]
+    while stack:
+        cur = stack.pop()
+        visited += 1
+        if visited > max_nodes:
+            return True
+        if isinstance(cur, memoryview):
+            total += cur.nbytes
+            if total >= threshold:
+                return True
+        elif isinstance(cur, (str, bytes, bytearray)):
+            total += len(cur)
+            if total >= threshold:
+                return True
+        elif isinstance(cur, _SMALL_SCALAR_TYPES):
+            continue
+        elif isinstance(cur, dict):
+            stack.extend(cur.values())
+        elif isinstance(cur, (list, tuple, set, frozenset)):
+            stack.extend(cur)
+        elif dataclasses.is_dataclass(cur) and not isinstance(cur, type):
+            stack.extend(getattr(cur, f.name) for f in dataclasses.fields(cur))
+        else:
+            # 第三方对象（如 Pydantic 响应）内部体积未知，保守下沉线程避免阻塞循环。
+            return True
+    return False
+
+
 def dump_body(body: Any) -> str:
     """将请求体完整序列化为 JSON,不对普通字段做整体截断。"""
     return json.dumps(mask_body(body), ensure_ascii=False, separators=(",", ":"))
 
 
-__all__ = ["mask_body", "dump_body"]
+__all__ = ["mask_body", "dump_body", "has_large_payload"]

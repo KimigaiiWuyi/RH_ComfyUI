@@ -997,3 +997,118 @@ async def test_upgrade_from_legacy_wallet_preserves_rows_and_adds_receipt_constr
             await session.rollback()
     finally:
         await engine.dispose()
+
+
+@_aio
+async def test_wallet_apply_single_rhbind_lookup_and_task_record_narrow_paths() -> None:
+    import inspect
+    import sqlite3
+
+    from sqlalchemy import event
+    from sqlalchemy.pool import StaticPool
+    from sqlalchemy.dialects import sqlite as sa_sqlite
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+    from RH_ComfyUI.utils.database.models import (
+        RHBind,
+        RHWalletOperation,
+        RHComfyuiTaskRecord,
+        RHComfyuiTaskStatus,
+    )
+
+    rhbind_table = RHBind.metadata.tables["rhbind"]
+    assert any(idx.name == "ix_rhbind_user_bot" for idx in rhbind_table.indexes)
+    for fn in (
+        RHComfyuiTaskRecord.find_running_match,
+        RHComfyuiTaskRecord.merge_vendor_task_id,
+        RHComfyuiTaskRecord.cas_update_point_cost,
+    ):
+        assert "select(cls)" not in inspect.getsource(fn)
+
+    engine = create_async_engine(
+        "sqlite+aiosqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    rhbind_selects: list[str] = []
+
+    @event.listens_for(engine.sync_engine, "before_cursor_execute")
+    def _capture(_conn: object, _cursor: object, statement: str, *_: object) -> None:
+        normalized = " ".join(statement.lower().split())
+        if normalized.startswith("select ") and " from rhbind " in normalized:
+            rhbind_selects.append(normalized)
+
+    try:
+        tables = [
+            RHBind.metadata.tables["rhbind"],
+            RHBind.metadata.tables["rhwalletoperation"],
+            RHBind.metadata.tables["rhcomfyuitaskrecord"],
+        ]
+        async with engine.begin() as conn:
+            await conn.run_sync(lambda sync: RHBind.metadata.create_all(sync, tables=tables))
+        key = "single-lookup-" + uuid4().hex
+        ops: tuple[tuple[Literal["charge", "settle", "refund"], int], ...] = (
+            ("charge", 100),
+            ("settle", 120),
+            ("refund", 0),
+        )
+        for kind, target in ops:
+            rhbind_selects.clear()
+            async with sessions() as session:
+                await RHBind.begin_write(session)
+                await RHWalletOperation.apply_in_session(session, operation_command(key, kind, target))
+                await session.commit()
+            # 每次资金操作最多查一次 rhbind（含刷新后不二次查询；atomic 扣退后仅 refresh 单行）
+            initial_lookups = [s for s in rhbind_selects if "where rhbind.user_id" in s]
+            assert len(initial_lookups) == 1, (kind, initial_lookups)
+
+        # 验证 find_running_match 在被污染的 sqlite_stat1 下仍走 ix_rhcomfyuitaskrecord_bot_trace
+        conn_raw = sqlite3.connect(":memory:")
+        try:
+            conn_raw.execute(
+                "CREATE TABLE rhcomfyuitaskrecord (id INTEGER PRIMARY KEY, bot_id TEXT, user_id TEXT, "
+                "trace_id TEXT, status TEXT, task_name TEXT, extra_params_json TEXT, created_at TEXT)"
+            )
+            conn_raw.execute("CREATE INDEX ix_rhcomfyuitaskrecord_bot_trace ON rhcomfyuitaskrecord (bot_id, trace_id)")
+            conn_raw.execute("CREATE INDEX ix_rhcomfyuitaskrecord_task_name ON rhcomfyuitaskrecord (task_name)")
+            conn_raw.execute(
+                "CREATE INDEX ix_rhcomfyuitaskrecord_bot_user_created "
+                "ON rhcomfyuitaskrecord (bot_id, user_id, created_at)"
+            )
+            conn_raw.execute("ANALYZE")
+            conn_raw.execute("DELETE FROM sqlite_stat1")
+            conn_raw.execute(
+                "INSERT INTO sqlite_stat1 VALUES ('rhcomfyuitaskrecord', 'ix_rhcomfyuitaskrecord_bot_trace', "
+                "'1446336 501 501')"
+            )
+            conn_raw.execute(
+                "INSERT INTO sqlite_stat1 VALUES ('rhcomfyuitaskrecord', 'ix_rhcomfyuitaskrecord_task_name', "
+                "'438416 334')"
+            )
+            conn_raw.execute(
+                "INSERT INTO sqlite_stat1 VALUES ('rhcomfyuitaskrecord', 'ix_rhcomfyuitaskrecord_bot_user_created', "
+                "'321552 501 334 1')"
+            )
+            conn_raw.execute("ANALYZE sqlite_master")
+            from sqlalchemy import func as sa_func
+
+            stmt = (
+                select(col(RHComfyuiTaskRecord.id), col(RHComfyuiTaskRecord.extra_params_json))
+                .where(col(RHComfyuiTaskRecord.bot_id) == "canvas")
+                .where(col(RHComfyuiTaskRecord.trace_id) == "trace-x")
+                .where(sa_func.coalesce(col(RHComfyuiTaskRecord.status), "") == RHComfyuiTaskStatus.RUNNING.value)
+                .where(sa_func.coalesce(col(RHComfyuiTaskRecord.user_id), "") == "1")
+                .where(sa_func.coalesce(col(RHComfyuiTaskRecord.task_name), "") == "seedance2")
+                .order_by(col(RHComfyuiTaskRecord.id).desc())
+                .limit(1)
+            )
+            compiled = stmt.compile(dialect=sa_sqlite.dialect(paramstyle="named"))
+            plan = " | ".join(
+                str(r[-1]) for r in conn_raw.execute("EXPLAIN QUERY PLAN " + str(compiled), compiled.params or {})
+            )
+            assert "ix_rhcomfyuitaskrecord_bot_trace" in plan
+        finally:
+            conn_raw.close()
+    finally:
+        await engine.dispose()

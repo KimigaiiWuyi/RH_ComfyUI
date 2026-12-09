@@ -124,7 +124,10 @@ class RHBind(Bind, table=True):
     旧 ``deduct_point`` / ``add_point`` / ``get_point`` 已转发到三桶逻辑。
     """
 
-    __table_args__ = {"extend_existing": True}
+    __table_args__ = (
+        Index("ix_rhbind_user_bot", "user_id", "bot_id"),
+        {"extend_existing": True},
+    )
     point: int = Field(default=20, title="可用积分(min三桶)")
     point_5h: int = Field(default=0, title="5小时桶余额")
     point_day: int = Field(default=0, title="日桶余额")
@@ -441,21 +444,19 @@ class RHBind(Bind, table=True):
         await session.refresh(row)
 
     @classmethod
-    async def ensure_refreshed_in_session(
+    async def _refresh_row_in_session(
         cls,
         session: AsyncSession,
-        user_id: str,
-        bot_id: str,
+        row: RHBind,
         *,
         vip_tier: str | None = None,
         force: bool = False,
     ) -> QuotaStatus:
         from ...core.billing.tier_quota import now_ts, normalize_tier, get_tier_quotas
 
-        row = await cls._wallet_in_session(session, user_id, bot_id, vip_tier=vip_tier)
         tier = normalize_tier(vip_tier if vip_tier is not None else row.vip_tier)
         quotas = get_tier_quotas(tier)
-        n = now_ts()
+        dirty = row.vip_tier != tier
         row.vip_tier = tier
         if not quotas.unlimited:
             h5, day, week, r5, rd, rw = cls._apply_lazy_refresh(
@@ -467,15 +468,40 @@ class RHBind(Bind, table=True):
                 rw=row.refreshed_at_week,
                 point=row.point,
                 quotas=quotas,
-                now=n,
+                now=now_ts(),
                 force=force,
             )
-            row.point_5h, row.point_day, row.point_week = h5, day, week
-            row.refreshed_at_5h, row.refreshed_at_day, row.refreshed_at_week = r5, rd, rw
-            row.point = cls._sync_available(h5, day, week)
-        session.add(row)
-        await session.flush()
+            avail = cls._sync_available(h5, day, week)
+            if (
+                row.point_5h != h5
+                or row.point_day != day
+                or row.point_week != week
+                or row.refreshed_at_5h != r5
+                or row.refreshed_at_day != rd
+                or row.refreshed_at_week != rw
+                or row.point != avail
+            ):
+                row.point_5h, row.point_day, row.point_week = h5, day, week
+                row.refreshed_at_5h, row.refreshed_at_day, row.refreshed_at_week = r5, rd, rw
+                row.point = avail
+                dirty = True
+        if dirty:
+            session.add(row)
+            await session.flush()
         return cls._row_status(row, tier)
+
+    @classmethod
+    async def ensure_refreshed_in_session(
+        cls,
+        session: AsyncSession,
+        user_id: str,
+        bot_id: str,
+        *,
+        vip_tier: str | None = None,
+        force: bool = False,
+    ) -> QuotaStatus:
+        row = await cls._wallet_in_session(session, user_id, bot_id, vip_tier=vip_tier)
+        return await cls._refresh_row_in_session(session, row, vip_tier=vip_tier, force=force)
 
     @classmethod
     @with_session
@@ -559,22 +585,18 @@ class RHBind(Bind, table=True):
         return await cls.ensure_refreshed(user_id, bot_id, vip_tier=vip_tier)
 
     @classmethod
-    async def deduct_triple_in_session(
+    async def _deduct_refreshed_row_in_session(
         cls,
         session: AsyncSession,
-        user_id: str,
-        bot_id: str,
+        row: RHBind,
+        status: QuotaStatus,
         amount: int,
-        *,
-        vip_tier: str | None = None,
     ) -> tuple[bool, QuotaResult]:
         from ...core.billing.tier_quota import now_ts
 
         validate_wallet_points(amount)
-        status = await cls.ensure_refreshed_in_session(session, user_id, bot_id, vip_tier=vip_tier)
         if amount == 0 or status["unlimited"]:
             return True, {**status}
-        row = await cls._wallet_in_session(session, user_id, bot_id, create=False)
         h5, day, week = cls._bucket_vals(row)
         short = [name for name, balance in (("h5", h5), ("day", day), ("week", week)) if balance < amount]
         if short:
@@ -586,7 +608,22 @@ class RHBind(Bind, table=True):
                 "short_buckets": short,
             }
         await cls._atomic_deduct_buckets_in_session(session, row, amount, now_ts())
-        return True, {**cls._row_status(row)}
+        return True, {**cls._row_status(row, status["tier"])}
+
+    @classmethod
+    async def deduct_triple_in_session(
+        cls,
+        session: AsyncSession,
+        user_id: str,
+        bot_id: str,
+        amount: int,
+        *,
+        vip_tier: str | None = None,
+    ) -> tuple[bool, QuotaResult]:
+        validate_wallet_points(amount)
+        row = await cls._wallet_in_session(session, user_id, bot_id, vip_tier=vip_tier)
+        status = await cls._refresh_row_in_session(session, row, vip_tier=vip_tier)
+        return await cls._deduct_refreshed_row_in_session(session, row, status, amount)
 
     @classmethod
     @with_session
@@ -603,21 +640,18 @@ class RHBind(Bind, table=True):
         return await cls.deduct_triple_in_session(session, user_id, bot_id, amount, vip_tier=vip_tier)
 
     @classmethod
-    async def add_triple_in_session(
+    async def _add_to_row_in_session(
         cls,
         session: AsyncSession,
-        user_id: str,
-        bot_id: str,
+        row: RHBind,
         amount: int,
         *,
         vip_tier: str | None = None,
         cap_to_tier: bool = True,
-        create: bool = True,
     ) -> QuotaStatus:
         from ...core.billing.tier_quota import normalize_tier, get_tier_quotas
 
         validate_wallet_points(amount)
-        row = await cls._wallet_in_session(session, user_id, bot_id, vip_tier=vip_tier, create=create)
         tier = normalize_tier(vip_tier if vip_tier is not None else row.vip_tier)
         quotas = get_tier_quotas(tier)
         if amount > 0 and not quotas.unlimited:
@@ -630,6 +664,22 @@ class RHBind(Bind, table=True):
                 cap_week=quotas.week if cap_to_tier else MAX_WALLET_POINTS,
             )
         return cls._row_status(row, tier)
+
+    @classmethod
+    async def add_triple_in_session(
+        cls,
+        session: AsyncSession,
+        user_id: str,
+        bot_id: str,
+        amount: int,
+        *,
+        vip_tier: str | None = None,
+        cap_to_tier: bool = True,
+        create: bool = True,
+    ) -> QuotaStatus:
+        validate_wallet_points(amount)
+        row = await cls._wallet_in_session(session, user_id, bot_id, vip_tier=vip_tier, create=create)
+        return await cls._add_to_row_in_session(session, row, amount, vip_tier=vip_tier, cap_to_tier=cap_to_tier)
 
     @classmethod
     @with_session
@@ -678,7 +728,8 @@ class RHBind(Bind, table=True):
         from ...core.billing.tier_quota import now_ts, get_tier_quotas, start_of_local_day, start_of_local_week
 
         await cls.begin_write(session)
-        status = await cls.ensure_refreshed_in_session(session, user_id, bot_id, vip_tier=vip_tier)
+        row = await cls._wallet_in_session(session, user_id, bot_id, vip_tier=vip_tier)
+        status = await cls._refresh_row_in_session(session, row, vip_tier=vip_tier)
         if status["unlimited"]:
             return status
         raw_keys = (
@@ -687,7 +738,6 @@ class RHBind(Bind, table=True):
             else list(buckets)
         )
         keys = {key.strip().lower() for key in raw_keys}
-        row = await cls._wallet_in_session(session, user_id, bot_id, create=False)
         quotas = get_tier_quotas(status["tier"])
         n = now_ts()
         if "h5" in keys:
@@ -1041,37 +1091,29 @@ class RHWalletOperation(BaseIDModel, table=True):
         if refunded and command.kind == "settle" and command.requested_target_points > 0:
             status, reason, delta = "declined", "already_refunded", 0
 
-        if command.kind == "charge" or (delta > 0 and not refunded):
-            before_status = await RHBind.ensure_refreshed_in_session(
-                session,
-                command.user_id,
-                command.bot_id,
-                vip_tier=command.vip_tier if command.kind == "charge" else None,
-            )
+        need_refresh = command.kind == "charge" or (delta > 0 and not refunded)
+        tier_override = command.vip_tier if command.kind == "charge" else None
+        # 同事务单次定位钱包行，避免刷新与扣/退各自重复查表与无变更 flush。
+        row = await RHBind._wallet_in_session(
+            session,
+            command.user_id,
+            command.bot_id,
+            vip_tier=tier_override if need_refresh else None,
+            create=need_refresh,
+        )
+        if need_refresh:
+            before_status = await RHBind._refresh_row_in_session(session, row, vip_tier=tier_override)
         else:
-            row = await RHBind._wallet_in_session(session, command.user_id, command.bot_id, create=False)
             before_status = RHBind._row_status(row)
         before = {key: before_status["buckets"][key]["balance"] for key in ("h5", "day", "week")}
         after_status = before_status
         if delta > 0:
-            ok, result = await RHBind.deduct_triple_in_session(
-                session,
-                command.user_id,
-                command.bot_id,
-                delta,
-                vip_tier=command.vip_tier if command.kind == "charge" else None,
-            )
+            ok, result = await RHBind._deduct_refreshed_row_in_session(session, row, before_status, delta)
             after_status = result
             if not ok:
                 status, reason, delta = "declined", "insufficient_points", 0
         elif delta < 0:
-            after_status = await RHBind.add_triple_in_session(
-                session,
-                command.user_id,
-                command.bot_id,
-                -delta,
-                create=False,
-            )
+            after_status = await RHBind._add_to_row_in_session(session, row, -delta)
         after = {key: after_status["buckets"][key]["balance"] for key in ("h5", "day", "week")}
         operation = cls(
             operation_key=command.operation_key,
@@ -2313,6 +2355,47 @@ class RHComfyuiTaskRecord(SQLModel, table=True):
         return found
 
     @classmethod
+    @with_read_session
+    async def list_recent_latency_page(
+        cls,
+        session: AsyncSession,
+        *,
+        before_id: int | None = None,
+        limit: int = 500,
+    ) -> list[tuple[int, str, str, int, int, str, int]]:
+        """按主键倒序取一页窄列供指标窗口冷启动回填，绝不读大 JSON 列。"""
+        if limit <= 0:
+            return []
+        stmt = select(
+            col(cls.id),
+            col(cls.task_name),
+            col(cls.status),
+            col(cls.elapsed_ms),
+            col(cls.point_cost),
+            col(cls.user_id),
+            col(cls.created_at),
+        )
+        if before_id is not None:
+            stmt = stmt.where(col(cls.id) < before_id)
+        stmt = stmt.order_by(col(cls.id).desc()).limit(limit)
+        rows = (await session.execute(stmt)).all()
+        found: list[tuple[int, str, str, int, int, str, int]] = []
+        for raw_id, raw_name, raw_status, raw_elapsed, raw_cost, raw_user, raw_created in rows:
+            if not isinstance(raw_id, int):
+                continue
+            name = raw_name if isinstance(raw_name, str) else ""
+            status = raw_status if isinstance(raw_status, str) else ""
+            elapsed = raw_elapsed if isinstance(raw_elapsed, int) and not isinstance(raw_elapsed, bool) else 0
+            cost = raw_cost if isinstance(raw_cost, int) and not isinstance(raw_cost, bool) else 0
+            user_id = raw_user if isinstance(raw_user, str) else ""
+            created_ts = 0
+            if isinstance(raw_created, datetime):
+                dt = raw_created if raw_created.tzinfo is not None else raw_created.replace(tzinfo=timezone.utc)
+                created_ts = max(0, int(dt.timestamp()))
+            found.append((raw_id, name, status, elapsed, cost, user_id, created_ts))
+        return found
+
+    @classmethod
     @with_session
     async def apply_key_prefix_batch(cls, session: AsyncSession, updates: dict[int, str]) -> int:
         """给这一页里对得上的行写脱敏钥。已是新掩码的不动。"""
@@ -2355,21 +2438,23 @@ class RHComfyuiTaskRecord(SQLModel, table=True):
         tid = trace_id.strip()
         if not tid:
             return None
+        # 窄列查询 + coalesce 锁定 bot_trace 索引，避开宽 blob 与偏斜 stat1 误扫 task_name。
         stmt = (
-            select(cls)
-            .where(col(cls.trace_id) == tid)
-            .where(col(cls.status) == RHComfyuiTaskStatus.RUNNING.value)
-            .where(col(cls.user_id) == user_id)
+            select(col(cls.id), col(cls.extra_params_json))
             .where(col(cls.bot_id) == bot_id)
-            .where(col(cls.task_name) == task_name)
+            .where(col(cls.trace_id) == tid)
+            .where(func.coalesce(col(cls.status), "") == RHComfyuiTaskStatus.RUNNING.value)
+            .where(func.coalesce(col(cls.user_id), "") == user_id)
+            .where(func.coalesce(col(cls.task_name), "") == task_name)
             .order_by(col(cls.id).desc())
             .limit(1)
         )
-        row = (await session.execute(stmt)).scalar_one_or_none()
-        if row is None or row.id is None:
+        row = (await session.execute(stmt)).first()
+        if row is None or not isinstance(row[0], int):
             return None
-        vendor_task_id, vendor_channel = _vendor_identity(row.extra_params_json or "")
-        return int(row.id), vendor_task_id, vendor_channel
+        extra_raw = row[1] if isinstance(row[1], str) else ""
+        vendor_task_id, vendor_channel = _vendor_identity(extra_raw)
+        return int(row[0]), vendor_task_id, vendor_channel
 
     @classmethod
     @with_read_session
@@ -2435,21 +2520,30 @@ class RHComfyuiTaskRecord(SQLModel, table=True):
         """
         if record_id <= 0 or not vendor_task_id:
             return False
-        stmt = select(cls).where(col(cls.id) == record_id)
-        row = (await session.execute(stmt)).scalar_one_or_none()
+        # 仅读窄列，避免写事务内加载 request_body_json / raw_response_json 宽字段。
+        stmt = select(col(cls.extra_params_json), col(cls.status)).where(col(cls.id) == record_id)
+        row = (await session.execute(stmt)).first()
         if row is None:
             return False
         from ...core.dispatch.active_tasks import _serialize_extra_params_keeping_vendor
 
-        extra = _extra_params_object(row.extra_params_json or "")
-        row.extra_params_json = _serialize_extra_params_keeping_vendor(
-            extra,
-            vendor_task_id=vendor_task_id,
-            channel_name=channel_name,
+        raw_extra = row[0] if isinstance(row[0], str) else ""
+        raw_status = row[1] if isinstance(row[1], str) else ""
+        extra = _extra_params_object(raw_extra)
+        changes: dict[str, object] = {
+            "extra_params_json": _serialize_extra_params_keeping_vendor(
+                extra,
+                vendor_task_id=vendor_task_id,
+                channel_name=channel_name,
+            )
+        }
+        # 接单即知通道；终态不改，避免盖掉结算时的供应商。
+        name = channel_name.strip()
+        if name and raw_status == RHComfyuiTaskStatus.RUNNING.value:
+            changes["backend_provider"] = name[:32]
+        await session.execute(
+            update(cls).where(col(cls.id) == record_id).values(**changes).execution_options(synchronize_session=False)
         )
-        # 接单即知通道。终态若没有新通道名，空值不会把这一列清掉。
-        cls.stamp_accepted_channel(row, channel_name)
-        session.add(row)
         return True
 
     @staticmethod
@@ -2477,19 +2571,19 @@ class RHComfyuiTaskRecord(SQLModel, table=True):
         """
         if record_id <= 0:
             return False
-        stmt = select(cls).where(col(cls.id) == int(record_id))
-        row = (await session.execute(stmt)).scalar_one_or_none()
+        rid = int(record_id)
+        stmt = select(col(cls.status), col(cls.point_cost), col(cls.extra_params_json)).where(col(cls.id) == rid)
+        row = (await session.execute(stmt)).first()
         if row is None:
             return False
-        if (row.status or "").strip().lower() != "ok":
+        raw_status = row[0] if isinstance(row[0], str) else ""
+        raw_cost = row[1] if isinstance(row[1], int) else 0
+        raw_extra = row[2].strip() if isinstance(row[2], str) else ""
+        if raw_status.strip().lower() != "ok":
             return False
-        if int(row.point_cost or 0) != int(expected):
+        if raw_cost != int(expected):
             return False
-        row.point_cost = int(new_cost)
         extra: dict[str, Any] = {}
-        raw_extra = (row.extra_params_json or "").strip()
-        import json
-
         if raw_extra:
             try:
                 parsed = json.loads(raw_extra)
@@ -2498,8 +2592,12 @@ class RHComfyuiTaskRecord(SQLModel, table=True):
             except (TypeError, ValueError):
                 extra = {}
         extra["usage_settled_points"] = int(new_cost)
-        row.extra_params_json = json.dumps(extra, ensure_ascii=False)
-        session.add(row)
+        await session.execute(
+            update(cls)
+            .where(col(cls.id) == rid)
+            .values(point_cost=int(new_cost), extra_params_json=json.dumps(extra, ensure_ascii=False))
+            .execution_options(synchronize_session=False)
+        )
         return True
 
     @classmethod
@@ -2762,6 +2860,7 @@ exec_list.extend(
         "ALTER TABLE rhbind ADD COLUMN refreshed_at_day INTEGER DEFAULT 0",
         "ALTER TABLE rhbind ADD COLUMN refreshed_at_week INTEGER DEFAULT 0",
         'ALTER TABLE rhbind ADD COLUMN vip_tier VARCHAR(16) DEFAULT "free"',
+        "CREATE INDEX IF NOT EXISTS ix_rhbind_user_bot ON rhbind (user_id, bot_id)",
         # ── admin stats 复合索引(与 SQLModel __table_args__ 对齐;旧库启动补齐) ──
         # 旧 5/7 列同名索引由下方 _upgrade_rh_task_record_spend_index 按需删除后再建
         "CREATE INDEX IF NOT EXISTS ix_rhcomfyuitaskrecord_bot_created_user_spend "

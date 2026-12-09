@@ -88,3 +88,28 @@ def test_mask_body_masks_image_base64_and_keeps_urls() -> None:
     assert masked["images"][1] == "ordinary"
     assert masked["InputImage"].startswith("<base64://")
     assert masked["prompt"] == short_b64
+
+
+def test_mask_body_fast_path_whitespace_and_has_large_payload() -> None:
+    from RH_ComfyUI.utils.core.safe_json import has_large_payload
+
+    clean_b64 = "ABCD1234" * 64
+    ws_b64 = "ABCD1234\n " * 64
+    body = {
+        "clean": "data:image/png;base64," + clean_b64,
+        "spaced": "DATA:IMAGE/PNG;BASE64," + ws_b64,
+        "already": "data:image/png;base64,<base64://0123456789#12>",
+        "not_b64": "data:image/png;base64,not!valid*chars",
+        "unicode_ws": "data:image/png;base64,AQID\u00a0BA==",
+    }
+    masked = mask_body(body)
+    # 含空白与不含空白的等价 base64 必须产出相同摘要与长度
+    assert masked["clean"].split(",", 1)[1] == masked["spaced"].split(",", 1)[1]
+    assert masked["already"] == body["already"]
+    assert masked["not_b64"] == body["not_b64"]
+    assert masked["unicode_ws"].startswith("data:image/png;base64,<base64://")
+    assert masked["unicode_ws"].endswith("#8>")
+
+    assert has_large_payload({"prompt": "short"}) is False
+    assert has_large_payload({"img": "A" * 70_000}) is True
+    assert has_large_payload([b"x" * 70_000]) is True

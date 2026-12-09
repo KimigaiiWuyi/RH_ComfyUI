@@ -236,6 +236,16 @@ class ActiveTaskRegistry:
     def get_by_record(self, record_id: int) -> ActiveGeneration | None:
         return self._by_record.get(int(record_id))
 
+    def inflight_counts_by_model(self) -> dict[str, int]:
+        """只读统计本进程当前按模型分组的在途任务数（纯内存同步快照）。"""
+        counts: dict[str, int] = {}
+        for ag in self._local.values():
+            name = ag.model_name.strip()
+            if not name:
+                continue
+            counts[name] = (counts[name] + 1) if name in counts else 1
+        return counts
+
     async def cancel(
         self,
         *,

@@ -67,6 +67,11 @@ class ModelRegistry:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._models: dict[str, AIGCGenerationBase] = {}
+        self._version: int = 0
+
+    @property
+    def version(self) -> int:
+        return self._version
 
     def register(self, model: AIGCGenerationBase) -> bool:
         """注册或覆盖同名模型。返回是否为新 name。
@@ -78,6 +83,7 @@ class ModelRegistry:
         with self._lock:
             existing = self._models.get(model.name)
             self._models[model.name] = model
+            self._version += 1
         if existing is None:
             logger.info(f"[ModelRegistry] 注册模型: {model.name} ({model.display_name})")
             return True
@@ -88,12 +94,16 @@ class ModelRegistry:
 
     def unregister(self, name: str) -> None:
         with self._lock:
-            self._models.pop(name, None)
+            if name in self._models:
+                self._models.pop(name, None)
+                self._version += 1
 
     def clear(self) -> None:
         """测试用:清空注册表"""
         with self._lock:
-            self._models.clear()
+            if self._models:
+                self._models.clear()
+                self._version += 1
 
     def get(self, name: str) -> Optional[AIGCGenerationBase]:
         return self._models.get(name)

@@ -104,10 +104,16 @@ class PipelineRegistry:
 
     def __init__(self) -> None:
         self._extra: dict[str, NodeDef] = {}
+        self._version: int = 0
+
+    @property
+    def version(self) -> int:
+        return self._version
 
     def register(self, node: NodeDef) -> None:
         # 兼容路径:登记一个不经模型的 NodeDef(正常流程不会走到)
         self._extra[node.name] = node
+        self._version += 1
 
     def _all_nodes(self) -> list[NodeDef]:
         from ...core.routing.registry import model_registry

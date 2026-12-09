@@ -824,13 +824,40 @@ def _summarize(interaction: Any) -> str:
     return f"outputs={_blocks(_get(interaction, 'outputs'))} steps={_blocks(_steps(interaction))}"
 
 
+def _compact_dump_value(value: Any, *, depth: int = 0) -> Any:
+    """有界裁剪嵌套值，避免对大 base64/bytes 调用 str() 卡住事件循环。"""
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return f"<bytes len={len(value)}>"
+    if isinstance(value, str):
+        if len(value) > 256:
+            return f"{value[:120]}...<len={len(value)}>"
+        return value
+    if depth >= 5:
+        return f"<{type(value).__name__}>"
+    if isinstance(value, dict):
+        items = list(value.items())
+        out = {str(k): _compact_dump_value(v, depth=depth + 1) for k, v in items[:24]}
+        if len(items) > 24:
+            out["..."] = f"+{len(items) - 24} keys"
+        return out
+    if isinstance(value, (list, tuple)):
+        out_list = [_compact_dump_value(item, depth=depth + 1) for item in value[:16]]
+        if len(value) > 16:
+            out_list.append(f"...+{len(value) - 16} items")
+        return out_list
+    return repr(value)[:256]
+
+
 def _safe_dump(interaction: Any) -> str:
-    """脱敏概览:优先 pydantic model_dump,截断避免刷屏(base64 会很长)。"""
+    """脱敏概览:先按字段裁剪大 bytes/base64 再字符串化，避免 MB 级 repr 卡死主循环。"""
     dump = getattr(interaction, "model_dump", None)
     try:
-        text = str(dump()) if callable(dump) else repr(interaction)
+        raw = dump() if callable(dump) else interaction
+        text = str(_compact_dump_value(raw))
     except Exception:  # noqa: BLE001
-        text = repr(interaction)
+        text = f"<{type(interaction).__name__}>"
     return text[:1500]
 
 

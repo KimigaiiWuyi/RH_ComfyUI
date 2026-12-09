@@ -272,3 +272,65 @@ def test_sleeps_between_attempts(monkeypatch):
     asyncio.run(_run())
     assert n["calls"] == 5
     assert sleeps == [5.0, 5.0, 5.0, 5.0]
+
+
+def test_retrying_client_offloads_large_json_once_across_retries(monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+
+    from RH_ComfyUI.utils.backends import http_retry
+
+    encode_calls = 0
+    real_encode = http_retry._encode_json_bytes
+
+    def _counting_encode(payload: object) -> bytes:
+        nonlocal encode_calls
+        encode_calls += 1
+        return real_encode(payload)
+
+    monkeypatch.setattr(http_retry, "_encode_json_bytes", _counting_encode)
+    seen_bodies: list[bytes] = []
+    seen_types: list[str] = []
+    attempts = 0
+
+    async def _handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        seen_bodies.append(request.content)
+        seen_types.append(request.headers["content-type"])
+        if attempts < 3:
+            raise httpx.ReadError("blip", request=request)
+        return httpx.Response(200, json={"ok": True})
+
+    caller_headers = {"Authorization": "Bearer tok"}
+    big_payload = {"prompt": "cat", "image": "A" * 80_000}
+
+    async def _run() -> None:
+        async with RetryingAsyncClient(transport=httpx.MockTransport(_handler), retry_wait_s=0) as client:
+            resp = await client.post("https://example.test/big", headers=caller_headers, json=big_payload)
+            assert resp.status_code == 200
+
+    asyncio.run(_run())
+    assert attempts == 3
+    assert encode_calls == 1
+    assert caller_headers == {"Authorization": "Bearer tok"}
+    assert all(ct == "application/json" for ct in seen_types)
+    assert json.loads(seen_bodies[-1].decode("utf-8")) == big_payload
+
+    # 客户端级默认 Content-Type 不得被大 JSON 预编码覆盖
+    client_ct: list[str] = []
+
+    async def _ct_handler(request: httpx.Request) -> httpx.Response:
+        client_ct.append(request.headers["content-type"])
+        return httpx.Response(200, json={"ok": True})
+
+    async def _run_custom_ct() -> None:
+        async with RetryingAsyncClient(
+            transport=httpx.MockTransport(_ct_handler),
+            headers={"Content-Type": "application/vnd.api+json"},
+            retry_wait_s=0,
+        ) as client:
+            resp = await client.post("https://example.test/big2", json=big_payload)
+            assert resp.status_code == 200
+
+    asyncio.run(_run_custom_ct())
+    assert client_ct == ["application/vnd.api+json"]

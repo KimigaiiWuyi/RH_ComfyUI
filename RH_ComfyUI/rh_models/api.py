@@ -15,6 +15,10 @@
 
 from __future__ import annotations
 
+import json
+import time
+import asyncio
+import hashlib
 from typing import Any, Optional
 from dataclasses import field, asdict, dataclass
 
@@ -121,6 +125,18 @@ class ModelEntry:
     # 缺省 False:未知/不完整条目 fail-closed,避免误展示取消
     supports_cancel: bool = False
     supports_remote_cancel: bool = False
+    # ── 2026-12 运行指标与实时拥堵:最近 60 次耗时/实耗积分/失败率 + 今日活跃 + 在途拥堵 ──
+    avg_elapsed_ms: Optional[int] = None
+    latency_sample_count: int = 0
+    avg_point_cost: Optional[int] = None
+    median_point_cost: Optional[int] = None
+    point_cost_sample_count: int = 0
+    today_users: int = 0
+    today_calls: int = 0
+    recent_failure_rate: float = 0.0
+    recent_terminal_count: int = 0
+    active_tasks: int = 0
+    congestion_level: str = "idle"
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -130,6 +146,54 @@ class ModelEntry:
         card_raw = data.get("card")
         channels_raw = data.get("channels")
         point_range_raw = data.get("point_range")
+        avg_raw = data["avg_elapsed_ms"] if "avg_elapsed_ms" in data else None
+        avg_elapsed = avg_raw if isinstance(avg_raw, int) and not isinstance(avg_raw, bool) and avg_raw > 0 else None
+        sample_raw = data["latency_sample_count"] if "latency_sample_count" in data else 0
+        sample_count = (
+            sample_raw if isinstance(sample_raw, int) and not isinstance(sample_raw, bool) and sample_raw >= 0 else 0
+        )
+        avg_cost_raw = data["avg_point_cost"] if "avg_point_cost" in data else None
+        avg_point_cost = (
+            avg_cost_raw
+            if isinstance(avg_cost_raw, int) and not isinstance(avg_cost_raw, bool) and avg_cost_raw > 0
+            else None
+        )
+        med_cost_raw = data["median_point_cost"] if "median_point_cost" in data else None
+        median_point_cost = (
+            med_cost_raw
+            if isinstance(med_cost_raw, int) and not isinstance(med_cost_raw, bool) and med_cost_raw > 0
+            else None
+        )
+        cost_cnt_raw = data["point_cost_sample_count"] if "point_cost_sample_count" in data else 0
+        point_cost_sample_count = (
+            cost_cnt_raw
+            if isinstance(cost_cnt_raw, int) and not isinstance(cost_cnt_raw, bool) and cost_cnt_raw >= 0
+            else 0
+        )
+        users_raw = data["today_users"] if "today_users" in data else 0
+        today_users = (
+            users_raw if isinstance(users_raw, int) and not isinstance(users_raw, bool) and users_raw >= 0 else 0
+        )
+        calls_raw = data["today_calls"] if "today_calls" in data else 0
+        today_calls = (
+            calls_raw if isinstance(calls_raw, int) and not isinstance(calls_raw, bool) and calls_raw >= 0 else 0
+        )
+        fail_raw = data["recent_failure_rate"] if "recent_failure_rate" in data else 0.0
+        fail_rate = (
+            float(fail_raw)
+            if isinstance(fail_raw, (int, float)) and not isinstance(fail_raw, bool) and 0.0 <= float(fail_raw) <= 1.0
+            else 0.0
+        )
+        term_raw = data["recent_terminal_count"] if "recent_terminal_count" in data else 0
+        term_count = term_raw if isinstance(term_raw, int) and not isinstance(term_raw, bool) and term_raw >= 0 else 0
+        active_raw = data["active_tasks"] if "active_tasks" in data else 0
+        active_tasks = (
+            active_raw if isinstance(active_raw, int) and not isinstance(active_raw, bool) and active_raw >= 0 else 0
+        )
+        level_raw = data["congestion_level"] if "congestion_level" in data else "idle"
+        congestion_level = (
+            level_raw if isinstance(level_raw, str) and level_raw in ("idle", "busy", "congested") else "idle"
+        )
         return cls(
             name=str(data.get("name", "")),
             display_name=str(data.get("display_name", "")),
@@ -154,6 +218,17 @@ class ModelEntry:
             catalog_group=str(data.get("catalog_group") or data.get("task_type") or ""),
             supports_cancel=bool(data.get("supports_cancel", False)),
             supports_remote_cancel=bool(data.get("supports_remote_cancel", False)),
+            avg_elapsed_ms=avg_elapsed,
+            latency_sample_count=sample_count,
+            avg_point_cost=avg_point_cost,
+            median_point_cost=median_point_cost,
+            point_cost_sample_count=point_cost_sample_count,
+            today_users=today_users,
+            today_calls=today_calls,
+            recent_failure_rate=fail_rate,
+            recent_terminal_count=term_count,
+            active_tasks=active_tasks,
+            congestion_level=congestion_level,
         )
 
 
@@ -304,55 +379,126 @@ def _port_to_schema(port_dict: dict) -> dict[str, Any]:
     return out
 
 
+@dataclass(frozen=True)
+class _ModelRuntimeMeta:
+    available: bool
+    reason: Optional[str]
+    card: dict[str, Any]
+    channels: list[dict[str, Any]]
+    execution_mode: str
+    supports_cancel: bool
+    supports_remote_cancel: bool
+    point_range: dict[str, int]
+
+
+async def _collect_model_runtime_meta(model_obj: Any, *, fallback_cost: int) -> _ModelRuntimeMeta:
+    """统一提取 ABC 模型的可用性、通道明细、取消标志与积分范围。"""
+    available = False
+    reason: Optional[str] = None
+    try:
+        available = await model_obj.check_available()
+    except Exception as e:  # noqa: BLE001
+        reason = f"check_available 异常: {e}"
+    if not available and reason is None:
+        try:
+            reason = await model_obj.unavailable_reason()
+        except Exception:  # noqa: BLE001
+            reason = "无可用通道"
+
+    channels: list[dict[str, Any]] = []
+    bindings: list[Any] = []
+    try:
+        bindings = model_obj.channel_bindings()
+    except Exception:  # noqa: BLE001
+        pass
+    for b in bindings:
+        ch_name = b.channel.name
+        channels.append(
+            {
+                "name": ch_name,
+                "vendor_model": b.vendor_model,
+                "available": await b.channel.check_available(),
+                "supports_cancel": channel_supports_cancel(model_obj, ch_name),
+                "supports_remote_cancel": _channel_supports_remote_cancel(model_obj, ch_name, channel=b.channel),
+            }
+        )
+
+    supports_cancel, supports_remote_cancel = _aggregate_cancel_flags(
+        channels,
+        fallback_cancel=bool(model_obj.supports_cancel),
+        fallback_remote=False,
+    )
+
+    range_min = range_max = fallback_cost
+    try:
+        range_min, range_max = model_obj.point_range()
+    except Exception:  # noqa: BLE001
+        pass
+
+    return _ModelRuntimeMeta(
+        available=available,
+        reason=None if available else reason,
+        card=model_obj.card.to_dict(),
+        channels=channels,
+        execution_mode=model_obj.execution_mode,
+        supports_cancel=supports_cancel,
+        supports_remote_cancel=supports_remote_cancel,
+        point_range={"min": range_min, "max": range_max},
+    )
+
+
+def _extract_image_input_caps(inputs: dict[str, Any]) -> tuple[bool, int]:
+    """提取图片参考输入能力:是否可传图与上限张数。"""
+    img_port = inputs["images"] if "images" in inputs else (inputs["image"] if "image" in inputs else None)
+    accepts_images = img_port is not None
+    max_input_images = int(img_port.max_items) if img_port is not None and img_port.max_items else 0
+    return accepts_images, max_input_images
+
+
+def _apply_runtime_metrics_to_entries(entries: list[ModelEntry]) -> None:
+    """一次内存扫描为全量条目写入耗时、失败率、今日活跃与实时拥堵等级。"""
+    if not entries:
+        return
+    from ..core.telemetry.latency import model_latency_tracker, collect_live_congestion
+
+    summaries = model_latency_tracker.all_summaries()
+    model_channels: dict[str, list[str]] = {}
+    for entry in entries:
+        avail_channels: list[str] = []
+        for ch in entry.channels:
+            if "available" in ch and bool(ch["available"]) and "name" in ch and isinstance(ch["name"], str):
+                avail_channels.append(ch["name"])
+        model_channels[entry.name] = avail_channels
+
+    live_map = collect_live_congestion(model_channels, summaries)
+    for entry in entries:
+        if entry.name in summaries:
+            summary = summaries[entry.name]
+            entry.avg_elapsed_ms = summary["avg_elapsed_ms"]
+            entry.latency_sample_count = summary["sample_count"]
+            entry.avg_point_cost = summary["avg_point_cost"]
+            entry.median_point_cost = summary["median_point_cost"]
+            entry.point_cost_sample_count = summary["point_cost_sample_count"]
+            entry.today_users = summary["today_users"]
+            entry.today_calls = summary["today_calls"]
+            entry.recent_failure_rate = summary["recent_failure_rate"]
+            entry.recent_terminal_count = summary["recent_terminal_count"]
+        if entry.name in live_map:
+            active_tasks, level = live_map[entry.name]
+            entry.active_tasks = active_tasks
+            entry.congestion_level = level
+
+
 async def _build_entry(node) -> ModelEntry:  # noqa: ANN001
     """从 NodeDef 构建 ModelEntry;可用性以 ABC 模型为准(任一通道可用即可用)"""
     from ..core.routing.registry import model_registry
 
-    available = False
-    reason: Optional[str] = None
-    card: dict[str, Any] = {}
-    channels: list[dict[str, Any]] = []
-    execution_mode = "sync"
-    supports_cancel = False
-    supports_remote_cancel = False
-
     model_obj = model_registry.get(node.name)
     if model_obj is not None:
-        # 以模型的通道为准:内置 + 外部插件注入的通道(如网关/Azure)任一可用即可用。
-        # 不能再按 backend Adapter 判定 —— Seedance/Gemini 已无 Adapter。
-        try:
-            available = await model_obj.check_available()
-        except Exception as e:  # noqa: BLE001
-            reason = f"check_available 异常: {e}"
-        if not available and reason is None:
-            try:
-                reason = await model_obj.unavailable_reason()
-            except Exception:  # noqa: BLE001
-                reason = "无可用通道"
-        card = model_obj.card.to_dict()
-        execution_mode = model_obj.execution_mode
-        supports_cancel = bool(model_obj.supports_cancel)
-        for b in model_obj.channel_bindings():
-            ch_name = b.channel.name
-            ch_local = channel_supports_cancel(model_obj, ch_name)
-            ch_remote = _channel_supports_remote_cancel(model_obj, ch_name, channel=b.channel)
-            channels.append(
-                {
-                    "name": ch_name,
-                    "vendor_model": b.vendor_model,
-                    "available": await b.channel.check_available(),
-                    "supports_cancel": ch_local,
-                    "supports_remote_cancel": ch_remote,
-                }
-            )
-        # 顶层与通道明细一致(OR);remote 无通道时 False(供应商级,不读模型 ClassVar)
-        supports_cancel, supports_remote_cancel = _aggregate_cancel_flags(
-            channels,
-            fallback_cancel=supports_cancel,
-            fallback_remote=False,
-        )
+        meta = await _collect_model_runtime_meta(model_obj, fallback_cost=node.point_cost)
     else:
-        # 回退:无 ABC 模型的历史节点仍按后端 Adapter 判定
+        available = False
+        reason: Optional[str] = None
         adapter = backend_registry.get(node.backend)
         if adapter is None:
             reason = f"后端 {node.backend} 未注册"
@@ -366,26 +512,23 @@ async def _build_entry(node) -> ModelEntry:  # noqa: ANN001
                     reason = await adapter.get_node_unavailable_reason(node)
                 except Exception:  # noqa: BLE001
                     reason = "后端不可用"
-        # 无 ABC 时按 backend 名给保守 cancel 能力(与 _channel_* 规则对齐)
-        if node.backend == "rh_app":
-            supports_cancel = False
-            supports_remote_cancel = False
-        elif node.backend in ("comfyui", "gemini-image"):
+        supports_cancel = False
+        supports_remote_cancel = False
+        if node.backend in ("comfyui", "gemini-image"):
             supports_cancel = True
             supports_remote_cancel = True
+        meta = _ModelRuntimeMeta(
+            available=available,
+            reason=None if available else reason,
+            card={},
+            channels=[],
+            execution_mode="sync",
+            supports_cancel=supports_cancel,
+            supports_remote_cancel=supports_remote_cancel,
+            point_range={"min": node.point_cost, "max": node.point_cost},
+        )
 
-    # 输入能力:是否可传参考图 + 上限(纯文生图 / 纯文本模型无 images 端口)
-    img_port = node.inputs.get("images") or node.inputs.get("image")
-    accepts_images = img_port is not None
-    max_input_images = int(img_port.max_items) if img_port is not None and img_port.max_items else 0
-
-    # 积分范围:min ~ max(动态计费模型有范围,固定计费模型 min=max)
-    range_min = range_max = node.point_cost
-    if model_obj is not None:
-        try:
-            range_min, range_max = model_obj.point_range()
-        except Exception:  # noqa: BLE001
-            pass
+    accepts_images, max_input_images = _extract_image_input_caps(node.inputs)
 
     return ModelEntry(
         name=node.name,
@@ -396,79 +539,29 @@ async def _build_entry(node) -> ModelEntry:  # noqa: ANN001
         description=node.description,
         point_cost=node.point_cost,
         priority=node.capabilities.priority,
-        available=available,
-        unavailable_reason=None if available else reason,
+        available=meta.available,
+        unavailable_reason=meta.reason,
         supported_tasks=list(node.capabilities.supported_tasks),
         input_schema=_port_to_schema(node.inputs),
         output_schema=_port_to_schema(node.outputs),
         requirements=list(node.requirements),
-        card=card,
-        channels=channels,
-        execution_mode=execution_mode,
+        card=meta.card,
+        channels=meta.channels,
+        execution_mode=meta.execution_mode,
         accepts_images=accepts_images,
         max_input_images=max_input_images,
-        point_range={"min": range_min, "max": range_max},
+        point_range=meta.point_range,
         catalog_group=_node_catalog_group(node),
-        supports_cancel=supports_cancel,
-        supports_remote_cancel=supports_remote_cancel,
+        supports_cancel=meta.supports_cancel,
+        supports_remote_cancel=meta.supports_remote_cancel,
     )
 
 
 async def _build_entry_from_model(model) -> ModelEntry:  # noqa: ANN001
-    """为无 NodeDef 的纯编程式模型(路径 C / 外部 ABC 模型)构建 ModelEntry。
-
-    这类模型只存在于 model_registry(model.node is None),不经 pipeline_registry;
-    没有它们清单就违背了"注册即三入口可见"的承诺。backend 留空(无 Adapter)。
-    """
-    available = False
-    reason: Optional[str] = None
-    try:
-        available = await model.check_available()
-    except Exception as e:  # noqa: BLE001
-        reason = f"check_available 异常: {e}"
-    if not available and reason is None:
-        try:
-            reason = await model.unavailable_reason()
-        except Exception:  # noqa: BLE001
-            reason = "无可用通道"
-
-    channels: list[dict[str, Any]] = []
-    bindings = []
-    try:
-        bindings = model.channel_bindings()
-    except Exception:  # noqa: BLE001
-        pass
-    for b in bindings:
-        ch_name = b.channel.name
-        ch_local = channel_supports_cancel(model, ch_name)
-        ch_remote = _channel_supports_remote_cancel(model, ch_name, channel=b.channel)
-        channels.append(
-            {
-                "name": ch_name,
-                "vendor_model": b.vendor_model,
-                "available": await b.channel.check_available(),
-                "supports_cancel": ch_local,
-                "supports_remote_cancel": ch_remote,
-            }
-        )
-
-    supports_cancel, supports_remote_cancel = _aggregate_cancel_flags(
-        channels,
-        fallback_cancel=bool(model.supports_cancel),
-        fallback_remote=False,
-    )
-
+    """为无 NodeDef 的纯编程式模型(路径 C / 外部 ABC 模型)构建 ModelEntry。"""
+    meta = await _collect_model_runtime_meta(model, fallback_cost=model.point_cost)
     input_schema = model.input_schema()
-    img_port = input_schema.get("images") or input_schema.get("image")
-    accepts_images = img_port is not None
-    max_input_images = int(img_port.max_items) if img_port is not None and img_port.max_items else 0
-
-    # 积分范围
-    range_min = range_max = model.point_cost
-    try:
-        range_min, range_max = model.point_range()
-    except Exception:  # noqa: BLE001
-        pass
+    accepts_images, max_input_images = _extract_image_input_caps(input_schema)
 
     modality = model.modality.value
     return ModelEntry(
@@ -479,20 +572,20 @@ async def _build_entry_from_model(model) -> ModelEntry:  # noqa: ANN001
         description=model.card.description,
         point_cost=model.point_cost,
         priority=model.priority,
-        available=available,
-        unavailable_reason=None if available else reason,
+        available=meta.available,
+        unavailable_reason=meta.reason,
         supported_tasks=[modality],
         input_schema=_port_to_schema(input_schema),
         output_schema=_port_to_schema(model.output_schema()),
-        card=model.card.to_dict(),
-        channels=channels,
-        execution_mode=model.execution_mode,
+        card=meta.card,
+        channels=meta.channels,
+        execution_mode=meta.execution_mode,
         accepts_images=accepts_images,
         max_input_images=max_input_images,
-        point_range={"min": range_min, "max": range_max},
+        point_range=meta.point_range,
         catalog_group=modality,
-        supports_cancel=supports_cancel,
-        supports_remote_cancel=supports_remote_cancel,
+        supports_cancel=meta.supports_cancel,
+        supports_remote_cancel=meta.supports_remote_cancel,
     )
 
 
@@ -575,6 +668,7 @@ async def build_model_catalog(
     # 去重:同一 name 只保留 priority 最高的节点
     # 解决运行时路径存在重复 YAML 副本导致调用方看到重复模型的问题
     entries = _deduplicate_by_name(entries)
+    _apply_runtime_metrics_to_entries(entries)
 
     # 按目录分组排序,内部按 priority 倒序
     entries.sort(key=lambda e: (e.catalog_group or e.task_type, -e.priority, e.display_name))
@@ -927,10 +1021,158 @@ def _build_echo_params(
     }
 
 
+# ═══════════════════════════════════════════════════════════════════════
+#  HTTP 预编码响应缓存 — 避免高并发下重复组装 schema 与 JSON 序列化
+# ═══════════════════════════════════════════════════════════════════════
+
+CATALOG_HTTP_CACHE_TTL_SEC: float = 5.0
+LATENCY_HTTP_CACHE_TTL_SEC: float = 3.0
+
+
+@dataclass(frozen=True)
+class _CatalogCacheItem:
+    body: bytes
+    etag: str
+    expires_mono: float
+    registry_stamp: tuple[int, int, int, int]
+
+
+@dataclass(frozen=True)
+class _LatencyHttpCacheItem:
+    revision: int
+    body: bytes
+    etag: str
+    expires_mono: float
+
+
+_catalog_http_cache: dict[str, _CatalogCacheItem] = {}
+_catalog_http_inflight: dict[str, asyncio.Task[tuple[bytes, str]]] = {}
+_catalog_resync_epoch: int = 0
+_latency_http_cache: _LatencyHttpCacheItem | None = None
+
+
+def _current_registry_stamp() -> tuple[int, int, int, int]:
+    from ..core.routing.registry import model_registry
+    from ..core.channels.registry import channel_registry
+
+    return (
+        model_registry.version,
+        channel_registry.version,
+        pipeline_registry.version,
+        _catalog_resync_epoch,
+    )
+
+
+def invalidate_catalog_http_cache() -> None:
+    """配置重绑或测试重置后立即清掉目录与耗时 HTTP 响应缓存。"""
+    global _catalog_resync_epoch, _latency_http_cache
+    _catalog_resync_epoch += 1
+    _catalog_http_cache.clear()
+    _latency_http_cache = None
+
+
+def _encode_json_with_etag(payload: object, *, etag_prefix: str = "") -> tuple[bytes, str]:
+    body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    digest = hashlib.sha1(body).hexdigest()[:16]
+    tag = f"{etag_prefix}-{digest}" if etag_prefix else digest
+    return body, f'W/"{tag}"'
+
+
+def _registered_model_channels() -> dict[str, list[str]]:
+    from ..core.routing.registry import model_registry
+
+    channels_by_model: dict[str, list[str]] = {}
+    for model in model_registry.all_models():
+        names: list[str] = []
+        try:
+            bindings = model.channel_bindings()
+        except Exception:  # noqa: BLE001 — 外部插件模型通道读取异常时降级为空
+            bindings = []
+        for b in bindings:
+            names.append(b.channel.name)
+        channels_by_model[model.name] = names
+    return channels_by_model
+
+
+def get_cached_latency_http_payload() -> tuple[bytes, str]:
+    """返回轻量指标端点的预编码 JSON 字节与 ETag（版本号变更或 3s 到期重编）。"""
+    global _latency_http_cache
+    from ..core.telemetry.latency import model_latency_tracker, collect_live_congestion
+
+    rev = model_latency_tracker.revision
+    now_mono = time.monotonic()
+    cached = _latency_http_cache
+    if cached is not None and cached.revision == rev and now_mono < cached.expires_mono:
+        return cached.body, cached.etag
+    summaries = model_latency_tracker.all_summaries()
+    live = collect_live_congestion(_registered_model_channels(), summaries)
+    payload = model_latency_tracker.build_endpoint_payload(live_congestion=live)
+    body, etag = _encode_json_with_etag(payload, etag_prefix=str(rev))
+    _latency_http_cache = _LatencyHttpCacheItem(
+        revision=rev,
+        body=body,
+        etag=etag,
+        expires_mono=now_mono + LATENCY_HTTP_CACHE_TTL_SEC,
+    )
+    return body, etag
+
+
+async def get_cached_catalog_http_payload(task_type: str | None = None) -> tuple[bytes, str]:
+    """返回目录预序列化 JSON 字节与 ETag。注册表变更立失,并发单飞防击穿。"""
+    if task_type is None:
+        cache_key = "__all__"
+        resolved_group: str | None = None
+    else:
+        resolved_group = _resolve_catalog_group(task_type)
+        if resolved_group is None:
+            payload = await get_models_by_task(task_type, include_unavailable=True)
+            return _encode_json_with_etag(payload)
+        cache_key = resolved_group
+
+    stamp = _current_registry_stamp()
+    now_mono = time.monotonic()
+    if cache_key in _catalog_http_cache:
+        cached = _catalog_http_cache[cache_key]
+        if cached.registry_stamp == stamp and now_mono < cached.expires_mono:
+            return cached.body, cached.etag
+
+    if cache_key in _catalog_http_inflight:
+        inflight = _catalog_http_inflight[cache_key]
+        if not inflight.done():
+            return await inflight
+
+    async def _build_and_store() -> tuple[bytes, str]:
+        if resolved_group is None:
+            catalog = await build_model_catalog(include_unavailable=True)
+        else:
+            catalog = await build_model_catalog(include_unavailable=True, task_type=resolved_group)
+        body, etag = _encode_json_with_etag(catalog)
+        latest_stamp = _current_registry_stamp()
+        _catalog_http_cache[cache_key] = _CatalogCacheItem(
+            body=body,
+            etag=etag,
+            expires_mono=time.monotonic() + CATALOG_HTTP_CACHE_TTL_SEC,
+            registry_stamp=latest_stamp,
+        )
+        return body, etag
+
+    task = asyncio.create_task(_build_and_store(), name=f"rh-catalog-encode-{cache_key}")
+    _catalog_http_inflight[cache_key] = task
+    try:
+        return await task
+    finally:
+        if cache_key in _catalog_http_inflight and _catalog_http_inflight[cache_key] is task:
+            _catalog_http_inflight.pop(cache_key, None)
+
+
 __all__ = [
     "ModelEntry",
+    "CATALOG_HTTP_CACHE_TTL_SEC",
     "build_model_catalog",
     "build_backend_summary",
     "get_models_by_task",
     "estimate_model_points",
+    "get_cached_catalog_http_payload",
+    "get_cached_latency_http_payload",
+    "invalidate_catalog_http_cache",
 ]

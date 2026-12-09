@@ -11,6 +11,7 @@ one layer of 5× / 5s is the contract.
 
 from __future__ import annotations
 
+import json
 import asyncio
 from typing import Any, TypeVar
 from contextlib import contextmanager
@@ -20,6 +21,8 @@ from collections.abc import Callable, Iterator, Awaitable
 import httpx
 
 from gsuid_core.logger import logger
+
+from ..core.safe_json import has_large_payload
 
 T = TypeVar("T")
 
@@ -96,6 +99,10 @@ async def call_with_network_retry(
     raise last
 
 
+def _encode_json_bytes(payload: Any) -> bytes:
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+
+
 class RetryingAsyncClient(httpx.AsyncClient):
     """httpx client whose ``request()`` retries transport errors 5× / 5s.
 
@@ -116,6 +123,22 @@ class RetryingAsyncClient(httpx.AsyncClient):
 
     async def request(self, method: str, url: Any, **kwargs: Any) -> httpx.Response:
         send = super().request
+        # httpx.post() 会显式透传 content=None，须按值判空而非仅判键存在。
+        has_raw_body = (
+            ("content" in kwargs and kwargs["content"] is not None)
+            or ("data" in kwargs and kwargs["data"] is not None)
+            or ("files" in kwargs and kwargs["files"] is not None)
+        )
+        # 大 JSON 请求体下沉线程预编码一次，既避开主循环卡顿也避免重试重复序列化。
+        if not has_raw_body and "json" in kwargs and kwargs["json"] is not None and has_large_payload(kwargs["json"]):
+            call_kwargs = dict(kwargs)
+            payload = call_kwargs.pop("json")
+            call_kwargs["content"] = await asyncio.to_thread(_encode_json_bytes, payload)
+            headers = httpx.Headers(call_kwargs["headers"] if "headers" in call_kwargs else None)
+            if "content-type" not in headers and "content-type" not in self.headers:
+                headers["Content-Type"] = "application/json"
+                call_kwargs["headers"] = headers
+            kwargs = call_kwargs
 
         async def _once() -> httpx.Response:
             return await send(method, url, **kwargs)
