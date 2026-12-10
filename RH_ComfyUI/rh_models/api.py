@@ -125,7 +125,7 @@ class ModelEntry:
     # 缺省 False:未知/不完整条目 fail-closed,避免误展示取消
     supports_cancel: bool = False
     supports_remote_cancel: bool = False
-    # ── 2026-12 运行指标与实时拥堵:最近 60 次耗时/实耗积分/失败率 + 今日活跃 + 在途拥堵 ──
+    # ── 2026-12 运行指标与实时拥堵:最近 60 次耗时/实耗积分/失败率 + 近期滚动活跃 + 在途拥堵 ──
     avg_elapsed_ms: Optional[int] = None
     latency_sample_count: int = 0
     avg_point_cost: Optional[int] = None
@@ -133,6 +133,8 @@ class ModelEntry:
     point_cost_sample_count: int = 0
     today_users: int = 0
     today_calls: int = 0
+    recent_3d_users: int = 0
+    recent_3d_calls: int = 0
     recent_failure_rate: float = 0.0
     recent_terminal_count: int = 0
     active_tasks: int = 0
@@ -177,6 +179,18 @@ class ModelEntry:
         calls_raw = data["today_calls"] if "today_calls" in data else 0
         today_calls = (
             calls_raw if isinstance(calls_raw, int) and not isinstance(calls_raw, bool) and calls_raw >= 0 else 0
+        )
+        recent_users_raw = data["recent_3d_users"] if "recent_3d_users" in data else 0
+        recent_3d_users = (
+            recent_users_raw
+            if isinstance(recent_users_raw, int) and not isinstance(recent_users_raw, bool) and recent_users_raw >= 0
+            else 0
+        )
+        recent_calls_raw = data["recent_3d_calls"] if "recent_3d_calls" in data else 0
+        recent_3d_calls = (
+            recent_calls_raw
+            if isinstance(recent_calls_raw, int) and not isinstance(recent_calls_raw, bool) and recent_calls_raw >= 0
+            else 0
         )
         fail_raw = data["recent_failure_rate"] if "recent_failure_rate" in data else 0.0
         fail_rate = (
@@ -225,6 +239,8 @@ class ModelEntry:
             point_cost_sample_count=point_cost_sample_count,
             today_users=today_users,
             today_calls=today_calls,
+            recent_3d_users=recent_3d_users,
+            recent_3d_calls=recent_3d_calls,
             recent_failure_rate=fail_rate,
             recent_terminal_count=term_count,
             active_tasks=active_tasks,
@@ -481,6 +497,8 @@ def _apply_runtime_metrics_to_entries(entries: list[ModelEntry]) -> None:
             entry.point_cost_sample_count = summary["point_cost_sample_count"]
             entry.today_users = summary["today_users"]
             entry.today_calls = summary["today_calls"]
+            entry.recent_3d_users = summary["recent_3d_users"]
+            entry.recent_3d_calls = summary["recent_3d_calls"]
             entry.recent_failure_rate = summary["recent_failure_rate"]
             entry.recent_terminal_count = summary["recent_terminal_count"]
         if entry.name in live_map:

@@ -1,12 +1,13 @@
-"""模型运行指标滑动窗口、今日活跃统计、实时拥堵评估与本地原子快照。
+"""模型运行指标滑动窗口、近期滚动活跃统计、实时拥堵评估与本地原子快照。
 
 热路径读/写全部在内存 O(1) 完成，零数据库写锁开销：
 - 耗时窗口：每模型定长队列（最近 60 次成功耗时），抗毛刺截尾均值；
 - 积分窗口：每模型定长队列（最近 60 次成功实耗积分），计算截尾均值与中位数；
 - 稳定窗口：每模型定长队列（最近 60 次 ok/failed 终态），计算近期失败率；
-- 今日热度：按 UTC+8 自然日自动翻转，记录今日调用次数与去重用户短哈希；
-- 持久化：后台节流异步原子写盘（v3 快照，兼容读取 v1/v2），关机钩子兜底刷盘；
-- 启动：优先毫秒级读取本地快照（零查库）；仅快照缺失、跨日或旧版时后台只读分页回填一次。
+- 滚动热度：按小时分桶维护最近 72 小时（3 天）调用与去重用户短哈希，随时间滚动刷新，
+  同时兼容导出 UTC+8 自然日口径的今日统计；
+- 持久化：后台节流异步原子写盘（v4 快照，兼容读取 v1/v2/v3），关机钩子兜底刷盘；
+- 启动：优先毫秒级读取本地 v4 快照（跨日亦可零查库热恢复）；缺失或旧版时后台回填一次。
 """
 
 from __future__ import annotations
@@ -27,6 +28,7 @@ from collections.abc import Callable, Sequence
 from gsuid_core.logger import logger
 
 LATENCY_WINDOW_SIZE: int = 60
+RECENT_ACTIVITY_HOURS: int = 72
 TRIM_MIN_SAMPLES: int = 10
 TRIM_RATIO: float = 0.1
 FAILURE_RATE_MIN_SAMPLES: int = 5
@@ -39,7 +41,7 @@ FLUSH_BATCH_THRESHOLD: int = 20
 STALE_RETENTION_DAYS: int = 90
 BACKFILL_PAGE_SIZE: int = 500
 BACKFILL_MAX_SCAN_ROWS: int = 20_000
-SNAPSHOT_SCHEMA_VERSION: int = 3
+SNAPSHOT_SCHEMA_VERSION: int = 4
 SNAPSHOT_FILENAME: str = "model_latency_snapshot.json"
 
 _BEIJING_TZ = timezone(timedelta(hours=8))
@@ -59,6 +61,8 @@ class ModelLatencySummary(TypedDict):
     point_cost_sample_count: int
     today_users: int
     today_calls: int
+    recent_3d_users: int
+    recent_3d_calls: int
     recent_failure_rate: float
     recent_terminal_count: int
     updated_at: int
@@ -71,22 +75,29 @@ class ModelMetricsPayloadItem(ModelLatencySummary):
     congestion_level: CongestionLevel
 
 
+class LatencySnapshotHourBucket(TypedDict):
+    """单个整点小时桶的持久化结构。"""
+
+    calls: int
+    user_hashes: list[str]
+
+
 class LatencySnapshotModelData(TypedDict):
-    """快照文件中单个模型的窗口与今日统计数据。"""
+    """快照文件中单个模型的窗口与近期滚动统计数据（v4）。"""
 
     samples: list[int]
     cost_samples: list[int]
     outcomes: list[int]
-    today_calls: int
-    today_user_hashes: list[str]
+    hourly_activity: dict[str, LatencySnapshotHourBucket]
     updated_at: int
 
 
 class LatencySnapshotFile(TypedDict):
-    """本地 JSON 快照文件的顶层结构（v3）。"""
+    """本地 JSON 快照文件的顶层结构（v4）。"""
 
     version: int
     window_size: int
+    activity_window_hours: int
     today_date: str
     updated_at: int
     models: dict[str, LatencySnapshotModelData]
@@ -96,9 +107,16 @@ class LatencyEndpointPayload(TypedDict):
     """轻量耗时与拥堵查询端点的 JSON 响应结构。"""
 
     window_size: int
+    activity_window_hours: int
     today_date: str
     updated_at: int
     models: dict[str, ModelMetricsPayloadItem]
+
+
+@dataclass
+class _HourlyActivity:
+    calls: int
+    user_hashes: set[str]
 
 
 @dataclass
@@ -106,8 +124,7 @@ class _ModelWindow:
     samples: deque[int]
     cost_samples: deque[int]
     outcomes: deque[bool]
-    today_user_hashes: set[str]
-    today_calls: int
+    hourly_activity: dict[int, _HourlyActivity]
     updated_at: int
     avg_elapsed_ms: int | None
 
@@ -117,6 +134,7 @@ class _HistoricalModelBucket:
     samples: list[int]
     cost_samples: list[int]
     outcomes: list[bool]
+    hourly_activity: dict[int, _HourlyActivity]
     today_user_hashes: set[str]
     today_calls: int
     updated_at: int
@@ -163,8 +181,23 @@ def beijing_day_start_ts(date_str: str) -> int:
     return int(dt.timestamp())
 
 
+def unix_hour_bucket(now_ts: int | None = None) -> int:
+    """将 Unix 秒时间戳折叠为整点小时桶序号（ts // 3600）。"""
+    return _resolve_now_ts(now_ts) // 3600
+
+
+def recent_activity_cutoff_hour(now_ts: int | None = None) -> int:
+    """最近 72 小时滚动窗口保留的最早小时桶序号（含该桶，共 72 槽）。"""
+    return unix_hour_bucket(now_ts) - (RECENT_ACTIVITY_HOURS - 1)
+
+
+def recent_activity_window_start_ts(now_ts: int | None = None) -> int:
+    """最近 72 小时滚动窗口最早有效小时桶的起始 Unix 秒时间戳。"""
+    return recent_activity_cutoff_hour(now_ts) * 3600
+
+
 def hash_user_id(user_id: str) -> str:
-    """将用户标识单向映射为 12 位短哈希用于今日去重计数，快照不落明文。"""
+    """将用户标识单向映射为 12 位短哈希用于去重计数，快照不落明文。"""
     cleaned = user_id.strip()
     if not cleaned or cleaned.lower() == "unknown":
         return ""
@@ -238,13 +271,13 @@ def default_snapshot_path() -> Path:
 
 
 def _parse_snapshot_payload(raw: object, *, window_size: int) -> _ParsedSnapshot | None:
-    """校验不可信磁盘快照 JSON（支持 v3 与旧版 v1/v2 升级），异常返回 None。"""
+    """校验不可信磁盘快照 JSON（支持 v4 与旧版 v1/v2/v3 升级），异常返回 None。"""
     if not isinstance(raw, dict):
         return None
     if "version" not in raw or "models" not in raw:
         return None
     version = raw["version"]
-    if not _is_valid_positive_int(version) or version not in (1, 2, SNAPSHOT_SCHEMA_VERSION):
+    if not _is_valid_positive_int(version) or version not in (1, 2, 3, SNAPSHOT_SCHEMA_VERSION):
         return None
     models_raw = raw["models"]
     if not isinstance(models_raw, dict):
@@ -277,6 +310,32 @@ def _parse_snapshot_payload(raw: object, *, window_size: int) -> _ParsedSnapshot
                     valid_outcomes.append(entry)
                 elif isinstance(entry, int) and entry in (0, 1):
                     valid_outcomes.append(bool(entry))
+
+        hourly_raw = item["hourly_activity"] if "hourly_activity" in item else None
+        valid_hourly: dict[int, _HourlyActivity] = {}
+        if isinstance(hourly_raw, dict):
+            for h_key_raw, h_val in hourly_raw.items():
+                if not isinstance(h_val, dict):
+                    continue
+                if isinstance(h_key_raw, int) and not isinstance(h_key_raw, bool) and h_key_raw > 0:
+                    hour_key = h_key_raw
+                elif isinstance(h_key_raw, str) and h_key_raw.strip().isdigit():
+                    hour_key = int(h_key_raw.strip())
+                    if hour_key <= 0:
+                        continue
+                else:
+                    continue
+                h_calls_raw = h_val["calls"] if "calls" in h_val else 0
+                h_calls = h_calls_raw if _is_valid_non_negative_int(h_calls_raw) else 0
+                h_hashes_raw = h_val["user_hashes"] if "user_hashes" in h_val else []
+                h_hashes: set[str] = set()
+                if isinstance(h_hashes_raw, list):
+                    for h in h_hashes_raw:
+                        if isinstance(h, str) and h.strip():
+                            h_hashes.add(h.strip()[:16])
+                if h_calls > 0 or h_hashes:
+                    valid_hourly[hour_key] = _HourlyActivity(calls=h_calls, user_hashes=h_hashes)
+
         hashes_raw = item["today_user_hashes"] if "today_user_hashes" in item else []
         valid_hashes: set[str] = set()
         if isinstance(hashes_raw, list):
@@ -288,12 +347,20 @@ def _parse_snapshot_payload(raw: object, *, window_size: int) -> _ParsedSnapshot
         updated_raw = item["updated_at"] if "updated_at" in item else 0
         updated_at = updated_raw if _is_valid_non_negative_int(updated_raw) else 0
 
-        if not valid_samples and not valid_costs and not valid_outcomes and not valid_hashes and today_calls == 0:
+        if (
+            not valid_samples
+            and not valid_costs
+            and not valid_outcomes
+            and not valid_hourly
+            and not valid_hashes
+            and today_calls == 0
+        ):
             continue
         parsed[model_name.strip()] = _HistoricalModelBucket(
             samples=valid_samples,
             cost_samples=valid_costs,
             outcomes=valid_outcomes,
+            hourly_activity=valid_hourly,
             today_user_hashes=valid_hashes,
             today_calls=today_calls,
             updated_at=updated_at,
@@ -405,7 +472,7 @@ def collect_live_congestion(
 
 
 class ModelLatencyTracker:
-    """进程级模型运行指标跟踪器（纯内存读写 + 异步节流快照 + 自然日翻转）。"""
+    """进程级模型运行指标跟踪器（纯内存读写 + 异步节流快照 + 72 小时滚动刷新）。"""
 
     def __init__(
         self,
@@ -420,7 +487,9 @@ class ModelLatencyTracker:
         self._flush_batch_threshold = max(1, int(flush_batch_threshold))
         self._stale_retention_days = max(1, int(stale_retention_days))
 
-        self._today_date: str = beijing_date_str()
+        now_ts = _resolve_now_ts(None)
+        self._today_date: str = beijing_date_str(now_ts)
+        self._current_hour: int = unix_hour_bucket(now_ts)
         self._windows: dict[str, _ModelWindow] = {}
         self._summaries: dict[str, ModelLatencySummary] = {}
         self._revision: int = 0
@@ -435,9 +504,9 @@ class ModelLatencyTracker:
         self._backfill_task: asyncio.Task[int] | None = None
         self._flush_lock: asyncio.Lock | None = None
         self._flush_lock_loop: asyncio.AbstractEventLoop | None = None
-        # 回填期间实时到达的终态事件队列：避免旧版/跨日快照合并时重复计数，也不丢新事件
+        # 回填期间实时到达的终态事件队列：避免旧版快照合并时重复计数，也不丢新事件
         self._backfill_live_events: list[tuple[str, str, int, int, str, bool, int]] | None = None
-        # 从旧版/跨日快照临时预填的模型集合：回填命中时应整体替换防重复
+        # 从旧版快照临时预填的模型集合：回填命中时应整体替换防重复
         self._provisional_models: set[str] = set()
 
     @property
@@ -464,17 +533,35 @@ class ModelLatencyTracker:
             return self._snapshot_path_override
         return default_snapshot_path()
 
-    def _ensure_today_date(self, now_ts: int | None = None) -> None:
-        """跨过 UTC+8 零点向前翻转时清空今日计数；不因乱序旧时间戳回滚。"""
-        current_day = beijing_date_str(now_ts)
-        if current_day <= self._today_date:
+    def _cutoff_hour(self) -> int:
+        return self._current_hour - (RECENT_ACTIVITY_HOURS - 1)
+
+    def _advance_time_window(self, now_ts: int | None = None) -> None:
+        """推进小时/自然日水位，淘汰超 72 小时旧桶并刷新滚动统计；不因乱序旧时间戳回滚。"""
+        ts = _resolve_now_ts(now_ts)
+        current_hour = unix_hour_bucket(ts)
+        current_day = beijing_date_str(ts)
+        hour_advanced = current_hour > self._current_hour
+        day_advanced = current_day > self._today_date
+        if not hour_advanced and not day_advanced:
             return
-        self._today_date = current_day
+        if hour_advanced:
+            self._current_hour = current_hour
+        if day_advanced:
+            self._today_date = current_day
+
+        cutoff_hour = self._cutoff_hour()
         changed = False
         for name, window in self._windows.items():
-            if window.today_calls > 0 or window.today_user_hashes:
-                window.today_calls = 0
-                window.today_user_hashes.clear()
+            expired = [h for h in window.hourly_activity if h < cutoff_hour]
+            for h in expired:
+                window.hourly_activity.pop(h, None)
+            # 跨日仅影响有今日统计的汇总；跨小时仅影响出现桶淘汰的模型
+            prev_summary = self._summaries[name] if name in self._summaries else None
+            had_today = prev_summary is not None and (
+                prev_summary["today_calls"] > 0 or prev_summary["today_users"] > 0
+            )
+            if expired or (day_advanced and had_today):
                 self._rebuild_summary(name, window)
                 changed = True
         if changed:
@@ -486,12 +573,25 @@ class ModelLatencyTracker:
         avg_cost = compute_trimmed_mean_ms(window.cost_samples)
         med_cost = compute_median_int(window.cost_samples)
         window.avg_elapsed_ms = avg
+
+        cutoff_hour = self._cutoff_hour()
+        # UTC+8 偏移为 8×3600 秒，自然日零点严格对齐整点小时桶边界
+        today_start_hour = beijing_day_start_ts(self._today_date) // 3600
+        recent_calls = 0
+        recent_users: set[str] = set()
+        today_calls = 0
+        today_users: set[str] = set()
+        for hour_key, bucket in window.hourly_activity.items():
+            if hour_key < cutoff_hour:
+                continue
+            recent_calls += bucket.calls
+            recent_users.update(bucket.user_hashes)
+            if hour_key >= today_start_hour:
+                today_calls += bucket.calls
+                today_users.update(bucket.user_hashes)
+
         has_any = (
-            avg is not None
-            or avg_cost is not None
-            or bool(window.outcomes)
-            or window.today_calls > 0
-            or bool(window.today_user_hashes)
+            avg is not None or avg_cost is not None or bool(window.outcomes) or recent_calls > 0 or bool(recent_users)
         )
         if not has_any:
             self._summaries.pop(model_name, None)
@@ -502,8 +602,10 @@ class ModelLatencyTracker:
             avg_point_cost=avg_cost,
             median_point_cost=med_cost,
             point_cost_sample_count=len(window.cost_samples),
-            today_users=len(window.today_user_hashes),
-            today_calls=window.today_calls,
+            today_users=len(today_users),
+            today_calls=today_calls,
+            recent_3d_users=len(recent_users),
+            recent_3d_calls=recent_calls,
             recent_failure_rate=compute_failure_rate(window.outcomes),
             recent_terminal_count=len(window.outcomes),
             updated_at=window.updated_at,
@@ -522,8 +624,7 @@ class ModelLatencyTracker:
             samples=deque(maxlen=self._window_size),
             cost_samples=deque(maxlen=self._window_size),
             outcomes=deque(maxlen=self._window_size),
-            today_user_hashes=set(),
-            today_calls=0,
+            hourly_activity={},
             updated_at=ts,
             avg_elapsed_ms=None,
         )
@@ -541,13 +642,13 @@ class ModelLatencyTracker:
         is_resumed: bool = False,
         now_ts: int | None = None,
     ) -> bool:
-        """同步记录一次终态事件（ok/failed/cancelled）：更新耗时、实耗积分、失败率与今日热度。"""
+        """同步记录一次终态事件（ok/failed/cancelled）：更新耗时、实耗积分、失败率与滚动热度。"""
         name = model_name.strip()
         norm_status = status.strip().lower()
         if not name or norm_status not in _TERMINAL_STATUSES:
             return False
         ts = _resolve_now_ts(now_ts)
-        self._ensure_today_date(ts)
+        self._advance_time_window(ts)
         window = self._get_or_create_window(name, ts)
 
         if norm_status == "ok" and not is_resumed and _is_valid_positive_int(elapsed_ms):
@@ -556,10 +657,19 @@ class ModelLatencyTracker:
             window.cost_samples.append(point_cost)
         if norm_status in _OUTCOME_STATUSES:
             window.outcomes.append(norm_status == "ok")
-        window.today_calls += 1
-        uid_hash = hash_user_id(user_id)
-        if uid_hash:
-            window.today_user_hashes.add(uid_hash)
+
+        hour_key = unix_hour_bucket(ts)
+        if hour_key >= self._cutoff_hour():
+            if hour_key in window.hourly_activity:
+                bucket = window.hourly_activity[hour_key]
+            else:
+                bucket = _HourlyActivity(calls=0, user_hashes=set())
+                window.hourly_activity[hour_key] = bucket
+            bucket.calls += 1
+            uid_hash = hash_user_id(user_id)
+            if uid_hash:
+                bucket.user_hashes.add(uid_hash)
+
         if self._backfill_live_events is not None:
             self._backfill_live_events.append((name, norm_status, elapsed_ms, point_cost, user_id, is_resumed, ts))
 
@@ -595,11 +705,13 @@ class ModelLatencyTracker:
         self,
         historical: dict[str, _HistoricalModelBucket],
         *,
-        include_today: bool,
+        cutoff_hour: int,
+        include_legacy_today: bool,
         mark_dirty: bool,
-    ) -> int:
-        """按「历史在前、实时在后」合并样本与今日去重集合，防止覆盖运行期新数据。"""
+    ) -> tuple[int, bool]:
+        """按「历史在前、实时在后」合并样本与 72 小时分桶，防止覆盖运行期新数据。"""
         merged_models = 0
+        pruned_any = False
         for raw_name, bucket in historical.items():
             name = raw_name.strip()
             if not name:
@@ -607,9 +719,24 @@ class ModelLatencyTracker:
             valid_samples = [val for val in bucket.samples if _is_valid_positive_int(val)]
             valid_costs = [val for val in bucket.cost_samples if _is_valid_positive_int(val)]
             valid_outcomes = list(bucket.outcomes)
-            hist_hashes = bucket.today_user_hashes if include_today else set()
-            hist_calls = bucket.today_calls if include_today else 0
-            if not valid_samples and not valid_costs and not valid_outcomes and not hist_hashes and hist_calls == 0:
+
+            hist_hourly: dict[int, _HourlyActivity] = {}
+            for hour_key, h_bucket in bucket.hourly_activity.items():
+                if hour_key < cutoff_hour:
+                    pruned_any = True
+                    continue
+                if h_bucket.calls > 0 or h_bucket.user_hashes:
+                    hist_hourly[hour_key] = _HourlyActivity(
+                        calls=h_bucket.calls,
+                        user_hashes=set(h_bucket.user_hashes),
+                    )
+            if include_legacy_today and not hist_hourly and (bucket.today_calls > 0 or bucket.today_user_hashes):
+                hist_hourly[self._current_hour] = _HourlyActivity(
+                    calls=bucket.today_calls,
+                    user_hashes=set(bucket.today_user_hashes),
+                )
+
+            if not valid_samples and not valid_costs and not valid_outcomes and not hist_hourly:
                 continue
             ts = bucket.updated_at if _is_valid_non_negative_int(bucket.updated_at) else 0
             if name in self._windows:
@@ -623,9 +750,16 @@ class ModelLatencyTracker:
                 if valid_outcomes:
                     combined_o = (valid_outcomes + list(live.outcomes))[-self._window_size :]
                     live.outcomes = deque(combined_o, maxlen=self._window_size)
-                if include_today:
-                    live.today_user_hashes.update(hist_hashes)
-                    live.today_calls += hist_calls
+                for hour_key, h_bucket in hist_hourly.items():
+                    if hour_key in live.hourly_activity:
+                        dst = live.hourly_activity[hour_key]
+                        dst.calls += h_bucket.calls
+                        dst.user_hashes.update(h_bucket.user_hashes)
+                    else:
+                        live.hourly_activity[hour_key] = _HourlyActivity(
+                            calls=h_bucket.calls,
+                            user_hashes=set(h_bucket.user_hashes),
+                        )
                 live.updated_at = max(live.updated_at, ts)
                 window = live
             else:
@@ -633,8 +767,7 @@ class ModelLatencyTracker:
                     samples=deque(valid_samples[-self._window_size :], maxlen=self._window_size),
                     cost_samples=deque(valid_costs[-self._window_size :], maxlen=self._window_size),
                     outcomes=deque(valid_outcomes[-self._window_size :], maxlen=self._window_size),
-                    today_user_hashes=set(hist_hashes),
-                    today_calls=hist_calls,
+                    hourly_activity=hist_hourly,
                     updated_at=ts,
                     avg_elapsed_ms=None,
                 )
@@ -646,10 +779,10 @@ class ModelLatencyTracker:
             self._bump_revision()
             if mark_dirty:
                 self._dirty = True
-        return merged_models
+        return merged_models, pruned_any
 
     def get_summary(self, model_name: str, *, now_ts: int | None = None) -> ModelLatencySummary | None:
-        self._ensure_today_date(now_ts)
+        self._advance_time_window(now_ts)
         if model_name in self._summaries:
             return self._summaries[model_name]
         return None
@@ -661,7 +794,7 @@ class ModelLatencyTracker:
         return None, 0
 
     def all_summaries(self, *, now_ts: int | None = None) -> dict[str, ModelLatencySummary]:
-        self._ensure_today_date(now_ts)
+        self._advance_time_window(now_ts)
         return dict(self._summaries)
 
     def build_endpoint_payload(
@@ -690,6 +823,8 @@ class ModelLatencyTracker:
                     point_cost_sample_count=item["point_cost_sample_count"],
                     today_users=item["today_users"],
                     today_calls=item["today_calls"],
+                    recent_3d_users=item["recent_3d_users"],
+                    recent_3d_calls=item["recent_3d_calls"],
                     recent_failure_rate=item["recent_failure_rate"],
                     recent_terminal_count=item["recent_terminal_count"],
                     updated_at=item["updated_at"],
@@ -705,6 +840,8 @@ class ModelLatencyTracker:
                     point_cost_sample_count=0,
                     today_users=0,
                     today_calls=0,
+                    recent_3d_users=0,
+                    recent_3d_calls=0,
                     recent_failure_rate=0.0,
                     recent_terminal_count=0,
                     updated_at=0,
@@ -713,6 +850,7 @@ class ModelLatencyTracker:
                 )
         return LatencyEndpointPayload(
             window_size=self._window_size,
+            activity_window_hours=RECENT_ACTIVITY_HOURS,
             today_date=self._today_date,
             updated_at=max_updated,
             models=ordered_models,
@@ -726,18 +864,23 @@ class ModelLatencyTracker:
     ) -> LatencySnapshotFile:
         """在事件循环中复制不可变快照供后台线程安全落盘，并裁剪长期僵尸键。"""
         ts = _resolve_now_ts(now_ts)
-        self._ensure_today_date(ts)
+        self._advance_time_window(ts)
         cutoff = ts - self._stale_retention_days * 86400
+        cutoff_hour = self._cutoff_hour()
         models_out: dict[str, LatencySnapshotModelData] = {}
         stale_names: list[str] = []
         for name, window in self._windows.items():
-            has_data = (
-                bool(window.samples)
-                or bool(window.cost_samples)
-                or bool(window.outcomes)
-                or window.today_calls > 0
-                or bool(window.today_user_hashes)
-            )
+            hourly_out: dict[str, LatencySnapshotHourBucket] = {}
+            for hour_key in sorted(window.hourly_activity.keys()):
+                if hour_key < cutoff_hour:
+                    continue
+                h_bucket = window.hourly_activity[hour_key]
+                if h_bucket.calls > 0 or h_bucket.user_hashes:
+                    hourly_out[str(hour_key)] = LatencySnapshotHourBucket(
+                        calls=h_bucket.calls,
+                        user_hashes=sorted(h_bucket.user_hashes),
+                    )
+            has_data = bool(window.samples) or bool(window.cost_samples) or bool(window.outcomes) or bool(hourly_out)
             if not has_data:
                 stale_names.append(name)
                 continue
@@ -748,8 +891,7 @@ class ModelLatencyTracker:
                 samples=list(window.samples),
                 cost_samples=list(window.cost_samples),
                 outcomes=[1 if ok else 0 for ok in window.outcomes],
-                today_calls=window.today_calls,
-                today_user_hashes=sorted(window.today_user_hashes),
+                hourly_activity=hourly_out,
                 updated_at=window.updated_at,
             )
         for stale in stale_names:
@@ -760,6 +902,7 @@ class ModelLatencyTracker:
         return LatencySnapshotFile(
             version=SNAPSHOT_SCHEMA_VERSION,
             window_size=self._window_size,
+            activity_window_hours=RECENT_ACTIVITY_HOURS,
             today_date=self._today_date,
             updated_at=ts,
             models=models_out,
@@ -858,26 +1001,37 @@ class ModelLatencyTracker:
     async def load_snapshot(self, path: Path | None = None, *, now_ts: int | None = None) -> bool:
         """启动快路径：毫秒级读取本地快照。
 
-        仅当快照为最新 v2 且今日日期一致时返回 True（零查库）；
-        旧版 v1 或跨日快照会先恢复历史耗时窗口，再返回 False 触发一次性后台补齐。
+        v4 快照自带 72 小时分桶，跨日重启也可直接裁剪旧桶后零查库热恢复；
+        旧版 v1/v2/v3 快照会先恢复历史指标，再返回 False 触发一次性后台补齐。
         """
         target = path if path is not None else self.snapshot_path()
         parsed = await asyncio.to_thread(_read_snapshot_file, target, self._window_size)
         if parsed is None:
             return False
-        current_day = beijing_date_str(now_ts)
+        ts = _resolve_now_ts(now_ts)
+        current_day = beijing_date_str(ts)
         self._today_date = current_day
-        same_day = parsed.version == SNAPSHOT_SCHEMA_VERSION and parsed.today_date == current_day
-        self._merge_buckets(parsed.models, include_today=same_day, mark_dirty=False)
+        self._current_hour = unix_hour_bucket(ts)
+        cutoff_hour = self._cutoff_hour()
+        is_current_schema = parsed.version == SNAPSHOT_SCHEMA_VERSION
+        legacy_same_day = not is_current_schema and parsed.today_date == current_day
+        _, pruned = self._merge_buckets(
+            parsed.models,
+            cutoff_hour=cutoff_hour,
+            include_legacy_today=legacy_same_day,
+            mark_dirty=False,
+        )
         self._last_flush_mono = time.monotonic()
-        if same_day:
+        if is_current_schema:
+            if pruned or parsed.today_date != current_day:
+                self._dirty = True
             self._provisional_models.clear()
-            logger.info(f"[ModelLatency] 已从本地 v3 快照恢复 {len(parsed.models)} 个模型的指标窗口")
+            logger.info(f"[ModelLatency] 已从本地 v4 快照恢复 {len(parsed.models)} 个模型的指标窗口")
             return True
         self._provisional_models = set(parsed.models.keys())
         logger.info(
-            f"[ModelLatency] 本地快照需补齐(version={parsed.version}, date={parsed.today_date or '-'});"
-            " 已先恢复历史指标，将后台只读补齐耗时、实耗积分、今日热度与失败率"
+            f"[ModelLatency] 本地快照需升级补齐(version={parsed.version}, date={parsed.today_date or '-'});"
+            " 已先恢复历史指标，将后台只读补齐耗时、实耗积分、近 3 天滚动热度与失败率"
         )
         return False
 
@@ -889,25 +1043,25 @@ class ModelLatencyTracker:
         max_scan_rows: int = BACKFILL_MAX_SCAN_ROWS,
         now_ts: int | None = None,
     ) -> int:
-        """冷启动只读分页回填：一次扫窄列同时补齐耗时、实耗积分、近期失败率与今日活跃。"""
+        """冷启动只读分页回填：一次扫窄列同时补齐耗时、实耗积分、近期失败率与近 3 天滚动活跃。"""
         from ...utils.database.models import RHComfyuiTaskRecord
 
-        current_day = beijing_date_str(now_ts)
-        self._ensure_today_date(now_ts)
-        today_start = beijing_day_start_ts(current_day)
+        ts = _resolve_now_ts(now_ts)
+        self._advance_time_window(ts)
+        cutoff_hour = self._cutoff_hour()
+        activity_start_ts = cutoff_hour * 3600
 
         samples_desc: dict[str, list[int]] = {}
         costs_desc: dict[str, list[int]] = {}
         outcomes_desc: dict[str, list[bool]] = {}
-        today_hashes: dict[str, set[str]] = {}
-        today_calls: dict[str, int] = {}
+        hourly_map: dict[str, dict[int, _HourlyActivity]] = {}
         latest_ts: dict[str, int] = {}
         remaining_targets: set[str] | None = set(target_models) if target_models else None
 
         self._backfill_live_events = []
         before_id: int | None = None
         scanned = 0
-        passed_today_boundary = False
+        passed_activity_boundary = False
         step = max(1, int(page_size))
         budget = max(step, int(max_scan_rows))
 
@@ -923,8 +1077,8 @@ class ModelLatencyTracker:
                 scanned += len(rows)
                 for row_id, task_name, status, elapsed_ms, point_cost, user_id, created_ts in rows:
                     before_id = row_id
-                    if created_ts > 0 and created_ts < today_start:
-                        passed_today_boundary = True
+                    if created_ts > 0 and created_ts < activity_start_ts:
+                        passed_activity_boundary = True
                     norm_status = status.strip().lower()
                     if norm_status not in _TERMINAL_STATUSES:
                         continue
@@ -955,14 +1109,23 @@ class ModelLatencyTracker:
                         if len(o_bucket) < self._window_size:
                             o_bucket.append(norm_status == "ok")
 
-                    if created_ts >= today_start:
-                        today_calls[name] = (today_calls[name] + 1) if name in today_calls else 1
-                        uh = hash_user_id(user_id)
-                        if uh:
-                            if name in today_hashes:
-                                today_hashes[name].add(uh)
+                    if created_ts >= activity_start_ts:
+                        hour_key = created_ts // 3600
+                        if hour_key >= cutoff_hour:
+                            if name in hourly_map:
+                                model_hours = hourly_map[name]
                             else:
-                                today_hashes[name] = {uh}
+                                model_hours = {}
+                                hourly_map[name] = model_hours
+                            if hour_key in model_hours:
+                                h_bucket = model_hours[hour_key]
+                            else:
+                                h_bucket = _HourlyActivity(calls=0, user_hashes=set())
+                                model_hours[hour_key] = h_bucket
+                            h_bucket.calls += 1
+                            uh = hash_user_id(user_id)
+                            if uh:
+                                h_bucket.user_hashes.add(uh)
 
                     if remaining_targets is not None and name in remaining_targets:
                         s_len = len(samples_desc[name]) if name in samples_desc else 0
@@ -970,7 +1133,7 @@ class ModelLatencyTracker:
                         if s_len >= self._window_size and o_len >= self._window_size:
                             remaining_targets.discard(name)
 
-                if passed_today_boundary and remaining_targets is not None and not remaining_targets:
+                if passed_activity_boundary and remaining_targets is not None and not remaining_targets:
                     break
                 await asyncio.sleep(0)
 
@@ -981,7 +1144,7 @@ class ModelLatencyTracker:
         self._provisional_models.clear()
 
         all_names = (
-            set(samples_desc.keys()) | set(costs_desc.keys()) | set(outcomes_desc.keys()) | set(today_calls.keys())
+            set(samples_desc.keys()) | set(costs_desc.keys()) | set(outcomes_desc.keys()) | set(hourly_map.keys())
         )
         # 旧快照预填的模型按 DB 基线替换防重复；无旧快照时的启动期实时样本拼接在历史之后
         merged = 0
@@ -989,21 +1152,35 @@ class ModelLatencyTracker:
             s_list = list(reversed(samples_desc[name])) if name in samples_desc else []
             c_list = list(reversed(costs_desc[name])) if name in costs_desc else []
             o_list = list(reversed(outcomes_desc[name])) if name in outcomes_desc else []
-            h_set = today_hashes[name] if name in today_hashes else set()
-            c_val = today_calls[name] if name in today_calls else 0
+            db_hours = hourly_map[name] if name in hourly_map else {}
             u_ts = latest_ts[name] if name in latest_ts else 0
             prev = self._windows[name] if name in self._windows else None
             is_provisional = name in provisional
             if prev is not None and not is_provisional:
-                # 排除回填期间记录的事件（下方统一重放），保留回填启动前的实时样本
                 pre_samples = list(prev.samples)
                 pre_costs = list(prev.cost_samples)
                 pre_outcomes = list(prev.outcomes)
                 final_samples = (s_list + pre_samples)[-self._window_size :]
                 final_costs = (c_list + pre_costs)[-self._window_size :]
                 final_outcomes = (o_list + pre_outcomes)[-self._window_size :]
-                final_hashes = set(h_set) | set(prev.today_user_hashes)
-                final_calls = c_val + prev.today_calls
+                final_hours: dict[int, _HourlyActivity] = {}
+                for h_key, h_bucket in db_hours.items():
+                    if h_key >= cutoff_hour:
+                        final_hours[h_key] = _HourlyActivity(
+                            calls=h_bucket.calls,
+                            user_hashes=set(h_bucket.user_hashes),
+                        )
+                for h_key, h_bucket in prev.hourly_activity.items():
+                    if h_key < cutoff_hour:
+                        continue
+                    if h_key in final_hours:
+                        final_hours[h_key].calls += h_bucket.calls
+                        final_hours[h_key].user_hashes.update(h_bucket.user_hashes)
+                    else:
+                        final_hours[h_key] = _HourlyActivity(
+                            calls=h_bucket.calls,
+                            user_hashes=set(h_bucket.user_hashes),
+                        )
             else:
                 final_samples = (
                     s_list[-self._window_size :] if s_list else (list(prev.samples) if prev is not None else [])
@@ -1014,14 +1191,16 @@ class ModelLatencyTracker:
                 final_outcomes = (
                     o_list[-self._window_size :] if o_list else (list(prev.outcomes) if prev is not None else [])
                 )
-                final_hashes = set(h_set)
-                final_calls = c_val
+                final_hours = {
+                    h_key: _HourlyActivity(calls=h_bucket.calls, user_hashes=set(h_bucket.user_hashes))
+                    for h_key, h_bucket in db_hours.items()
+                    if h_key >= cutoff_hour
+                }
             window = _ModelWindow(
                 samples=deque(final_samples, maxlen=self._window_size),
                 cost_samples=deque(final_costs, maxlen=self._window_size),
                 outcomes=deque(final_outcomes, maxlen=self._window_size),
-                today_user_hashes=final_hashes,
-                today_calls=final_calls,
+                hourly_activity=final_hours,
                 updated_at=max(u_ts, prev.updated_at if prev is not None else 0),
                 avg_elapsed_ms=None,
             )
@@ -1049,11 +1228,11 @@ class ModelLatencyTracker:
             self._bump_revision()
             self._dirty = True
         await self.flush(force=True, now_ts=now_ts)
-        logger.info(f"[ModelLatency] 冷启动回填完成: 扫描 {scanned} 行, 恢复 {merged} 个模型并已写入本地 v3 快照")
+        logger.info(f"[ModelLatency] 冷启动回填完成: 扫描 {scanned} 行, 恢复 {merged} 个模型并已写入本地 v4 快照")
         return merged
 
     async def initialize_on_start(self, *, active_models: frozenset[str] | None = None) -> None:
-        """启动入口：当日 v2 快照则零查库恢复；缺失/旧版/跨日时后台异步补齐一次。"""
+        """启动入口：v4 快照直接零查库热恢复；缺失或旧版快照时后台异步补齐一次。"""
         if await self.load_snapshot():
             return
         if self._backfill_task is not None and not self._backfill_task.done():
@@ -1090,6 +1269,7 @@ class ModelLatencyTracker:
         snapshot_path: Path | None = None,
         window_size: int | None = None,
         today_date: str | None = None,
+        now_ts: int | None = None,
     ) -> None:
         """单测隔离钩子：取消后台任务、清空内存状态并重定向快照路径。"""
         self._cancel_debounce()
@@ -1099,7 +1279,16 @@ class ModelLatencyTracker:
         self._backfill_task = None
         if window_size is not None:
             self._window_size = max(1, int(window_size))
-        self._today_date = today_date if today_date is not None else beijing_date_str()
+        if now_ts is not None:
+            self._current_hour = unix_hour_bucket(now_ts)
+            self._today_date = today_date if today_date is not None else beijing_date_str(now_ts)
+        elif today_date is not None:
+            self._today_date = today_date
+            self._current_hour = beijing_day_start_ts(today_date) // 3600
+        else:
+            ts = _resolve_now_ts(None)
+            self._current_hour = unix_hour_bucket(ts)
+            self._today_date = beijing_date_str(ts)
         self._windows.clear()
         self._summaries.clear()
         self._revision += 1
@@ -1156,17 +1345,22 @@ def get_model_latency_summary(model_name: str) -> ModelLatencySummary | None:
 
 __all__ = [
     "LATENCY_WINDOW_SIZE",
+    "RECENT_ACTIVITY_HOURS",
     "TRIM_MIN_SAMPLES",
     "FAILURE_RATE_MIN_SAMPLES",
     "CongestionLevel",
     "ModelLatencySummary",
     "ModelMetricsPayloadItem",
+    "LatencySnapshotHourBucket",
     "LatencySnapshotModelData",
     "LatencySnapshotFile",
     "LatencyEndpointPayload",
     "ModelLatencyTracker",
     "beijing_date_str",
     "beijing_day_start_ts",
+    "unix_hour_bucket",
+    "recent_activity_cutoff_hour",
+    "recent_activity_window_start_ts",
     "hash_user_id",
     "compute_trimmed_mean_ms",
     "compute_median_int",

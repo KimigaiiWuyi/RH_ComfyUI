@@ -1,4 +1,4 @@
-"""模型运行指标滑动窗口、今日活跃统计、拥堵评估、v2 快照与 HTTP 响应缓存测试。"""
+"""模型运行指标滑动窗口、近 3 天滚动活跃统计、拥堵评估、v4 快照与 HTTP 响应缓存测试。"""
 
 from __future__ import annotations
 
@@ -124,16 +124,48 @@ def test_sliding_window_today_users_failure_rate_and_midnight_rollover() -> None
     assert summary["sample_count"] == 2
     assert summary["today_users"] == 3
     assert summary["today_calls"] == 4
+    assert summary["recent_3d_users"] == 3
+    assert summary["recent_3d_calls"] == 4
     assert summary["recent_terminal_count"] == 3
     assert summary["recent_failure_rate"] == round(1 / 3, 4)
 
-    # 跨过北京零点：今日人数与调用归零，但 60 次耗时与失败率窗口保留
+    # 跨过北京零点：今日人数与调用归零，但近 3 天滚动热度与 60 次窗口均不受零点断崖影响
     next_day = tracker.get_summary("demo_model", now_ts=day2_ts)
     assert next_day is not None
     assert next_day["today_users"] == 0
     assert next_day["today_calls"] == 0
+    assert next_day["recent_3d_users"] == 3
+    assert next_day["recent_3d_calls"] == 4
     assert next_day["avg_elapsed_ms"] == 15_000
     assert next_day["recent_terminal_count"] == 3
+
+    # 第 3 天 u_1 再次调用并新增 u_4：与第 1 天合并去重共 4 人，5 次调用
+    day3_ts = day1_ts + 48 * 3600
+    tracker.record_outcome("demo_model", status="ok", elapsed_ms=12_000, user_id="u_1", now_ts=day3_ts)
+    tracker.record_outcome("demo_model", status="ok", elapsed_ms=12_000, user_id="u_4", now_ts=day3_ts + 30)
+    mid = tracker.get_summary("demo_model", now_ts=day3_ts + 60)
+    assert mid is not None
+    assert mid["recent_3d_users"] == 4
+    assert mid["recent_3d_calls"] == 6
+
+    # 第 1 天 + 71 小时：第 1 天桶仍在 72 小时窗口内
+    still_in = tracker.get_summary("demo_model", now_ts=day1_ts + 71 * 3600)
+    assert still_in is not None
+    assert still_in["recent_3d_users"] == 4
+    assert still_in["recent_3d_calls"] == 6
+
+    # 第 1 天 + 72 小时：第 1 天桶自动滚动淘汰，仅剩第 3 天的 u_1 与 u_4
+    rolled = tracker.get_summary("demo_model", now_ts=day1_ts + 72 * 3600)
+    assert rolled is not None
+    assert rolled["recent_3d_users"] == 2
+    assert rolled["recent_3d_calls"] == 2
+
+    # 第 3 天 + 72 小时：全部过期滚出，仅保留耗时与失败率样本
+    expired = tracker.get_summary("demo_model", now_ts=day3_ts + 72 * 3600)
+    assert expired is not None
+    assert expired["recent_3d_users"] == 0
+    assert expired["recent_3d_calls"] == 0
+    assert expired["sample_count"] == 4
 
 
 def test_v2_snapshot_roundtrip_v1_compat_and_stale_pruning(tmp_path: Path) -> None:
@@ -168,13 +200,53 @@ def test_v2_snapshot_roundtrip_v1_compat_and_stale_pruning(tmp_path: Path) -> No
         assert s is not None
         assert s["avg_elapsed_ms"] == 12_000
         assert s["today_users"] == 2
+        assert s["recent_3d_users"] == 2
         assert s["recent_failure_rate"] == 0.5
-        # 重启后老用户再次调用不重复增加 today_users
+        # 重启后老用户再次调用不重复增加去重人数
         reader.record_outcome("active_model", status="ok", elapsed_ms=14_000, user_id="alice", now_ts=now + 10)
         s2 = reader.get_summary("active_model", now_ts=now + 10)
         assert s2 is not None
         assert s2["today_users"] == 2
         assert s2["today_calls"] == 3
+        assert s2["recent_3d_users"] == 2
+        assert s2["recent_3d_calls"] == 3
+
+        # 跨日重启：v4 快照自带 72 小时分桶，仍可零查库热恢复且保留近 3 天人数
+        next_day_ts = now + 24 * 3600
+        next_day_reader = ModelLatencyTracker(window_size=60)
+        next_day_reader.reset_for_tests(snapshot_path=snap_path, now_ts=next_day_ts)
+        assert await next_day_reader.load_snapshot(now_ts=next_day_ts) is True
+        s_next = next_day_reader.get_summary("active_model", now_ts=next_day_ts)
+        assert s_next is not None
+        assert s_next["today_users"] == 0
+        assert s_next["recent_3d_users"] == 2
+        assert s_next["recent_3d_calls"] == 2
+
+        # 兼容旧版 v3 快照：先恢复历史指标，但返回 False 触发一次性补齐升级为 v4
+        v3_payload = {
+            "version": 3,
+            "window_size": 60,
+            "today_date": beijing_date_str(now),
+            "updated_at": now,
+            "models": {
+                "legacy_v3": {
+                    "samples": [9000, 11000],
+                    "cost_samples": [50, 70],
+                    "outcomes": [1, 1],
+                    "today_calls": 2,
+                    "today_user_hashes": ["aaa", "bbb"],
+                    "updated_at": now,
+                }
+            },
+        }
+        snap_path.write_text(json.dumps(v3_payload), encoding="utf-8")
+        v3_upgrader = ModelLatencyTracker(window_size=60)
+        v3_upgrader.reset_for_tests(snapshot_path=snap_path, now_ts=now)
+        assert await v3_upgrader.load_snapshot(now_ts=now) is False
+        v3_s = v3_upgrader.get_summary("legacy_v3", now_ts=now)
+        assert v3_s is not None
+        assert v3_s["today_users"] == 2
+        assert v3_s["recent_3d_users"] == 2
 
         # 兼容旧版 v1 快照：先恢复历史耗时，但返回 False 触发一次性补齐升级
         v1_payload = {
@@ -213,11 +285,21 @@ def test_cold_backfill_populates_latency_failure_rate_and_today_users(
 
         now_dt = datetime(2026, 12, 9, 10, 0, 0, tzinfo=timezone.utc)
         yesterday_dt = datetime(2026, 12, 8, 10, 0, 0, tzinfo=timezone.utc)
+        four_days_ago_dt = datetime(2026, 12, 5, 10, 0, 0, tzinfo=timezone.utc)
         now_ts = int(now_dt.timestamp())
 
         async with maker() as session:
             rows = [
-                # 昨日成功记录：进耗时与稳定窗口，不计今日人数
+                # 4 天前记录：进耗时与稳定窗口，超过 72 小时不计近 3 天人数
+                RHComfyuiTaskRecord(
+                    user_id="ancient_u",
+                    task_type="image",
+                    task_name="model_a",
+                    status="ok",
+                    elapsed_ms=20_000,
+                    created_at=four_days_ago_dt,
+                ),
+                # 昨日成功记录：进耗时、稳定窗口与近 3 天滚动窗口，不计今日人数
                 RHComfyuiTaskRecord(
                     user_id="old_u",
                     task_type="image",
@@ -282,15 +364,18 @@ def test_cold_backfill_populates_latency_failure_rate_and_today_users(
         assert merged == 2
         sa = tracker.get_summary("model_a", now_ts=now_ts + 10)
         assert sa is not None
-        # 耗时样本：[10_000, 20_000, 30_000] → 均值 20_000
+        # 耗时样本：[20_000, 10_000, 20_000, 30_000] → 均值 20_000
         assert sa["avg_elapsed_ms"] == 20_000
-        assert sa["sample_count"] == 3
-        # 终态 ok/failed：3 ok + 1 failed → 25%
-        assert sa["recent_terminal_count"] == 4
-        assert sa["recent_failure_rate"] == 0.25
-        # 今日去重用户：u1, u2, u4（old_u 属昨日不计）→ 3 人，今日调用 4 次
+        assert sa["sample_count"] == 4
+        # 终态 ok/failed：4 ok + 1 failed → 20%
+        assert sa["recent_terminal_count"] == 5
+        assert sa["recent_failure_rate"] == 0.2
+        # 今日去重用户：u1, u2, u4（old_u/ancient_u 不计今日）→ 3 人，今日调用 4 次
         assert sa["today_users"] == 3
         assert sa["today_calls"] == 4
+        # 近 3 天去重用户：old_u, u1, u2, u4（ancient_u 超过 72h 不计）→ 4 人，5 次调用
+        assert sa["recent_3d_users"] == 4
+        assert sa["recent_3d_calls"] == 5
         assert snap_path.is_file()
 
         await engine.dispose()
@@ -443,6 +528,7 @@ def test_http_latency_and_catalog_expose_metrics_and_congestion(tmp_path: Path) 
         assert r1.status_code == 200
         body1 = r1.json()
         assert body1["window_size"] == 60
+        assert body1["activity_window_hours"] == 72
         m_lat = body1["models"]["gpt-image-2"]
         assert m_lat["avg_elapsed_ms"] == 16_000
         assert m_lat["sample_count"] == 4
@@ -451,6 +537,8 @@ def test_http_latency_and_catalog_expose_metrics_and_congestion(tmp_path: Path) 
         assert m_lat["point_cost_sample_count"] == 4
         assert m_lat["today_users"] == 6
         assert m_lat["today_calls"] == 6
+        assert m_lat["recent_3d_users"] == 6
+        assert m_lat["recent_3d_calls"] == 6
         assert m_lat["recent_terminal_count"] == 6
         assert m_lat["recent_failure_rate"] == round(2 / 6, 4)
         assert m_lat["congestion_level"] == "congested"
@@ -469,6 +557,8 @@ def test_http_latency_and_catalog_expose_metrics_and_congestion(tmp_path: Path) 
         assert entry["median_point_cost"] == 110
         assert entry["point_cost_sample_count"] == 4
         assert entry["today_users"] == 6
+        assert entry["recent_3d_users"] == 6
+        assert entry["recent_3d_calls"] == 6
         assert entry["recent_failure_rate"] == round(2 / 6, 4)
         assert entry["congestion_level"] == "congested"
 

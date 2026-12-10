@@ -61,11 +61,16 @@ class ModelInfo(_Base):
     supports_remote_cancel: bool = False
     # channels:[{name, vendor_model, available, supports_cancel, supports_remote_cancel}]
     channels: list[dict] = []
-    # 最近 60 次成功生成耗时截尾均值(毫秒)、失败率、今日活跃与实时拥堵
+    # 最近 60 次成功生成耗时/实耗积分、失败率、近期滚动活跃与实时拥堵
     avg_elapsed_ms: int | None = None
     latency_sample_count: int = 0
+    avg_point_cost: int | None = None
+    median_point_cost: int | None = None
+    point_cost_sample_count: int = 0
     today_users: int = 0
     today_calls: int = 0
+    recent_3d_users: int = 0
+    recent_3d_calls: int = 0
     recent_failure_rate: float = 0.0
     recent_terminal_count: int = 0
     active_tasks: int = 0
@@ -100,8 +105,13 @@ class ModelLatencyItem(_Base):
 
     avg_elapsed_ms: int | None = None
     sample_count: int = 0
+    avg_point_cost: int | None = None
+    median_point_cost: int | None = None
+    point_cost_sample_count: int = 0
     today_users: int = 0
     today_calls: int = 0
+    recent_3d_users: int = 0
+    recent_3d_calls: int = 0
     recent_failure_rate: float = 0.0
     recent_terminal_count: int = 0
     active_tasks: int = 0
@@ -113,6 +123,7 @@ class ModelLatencyCatalog(_Base):
     """/models/latency 的返回。"""
 
     window_size: int = 60
+    activity_window_hours: int = 72
     today_date: str = ""
     updated_at: int = 0
     models: dict[str, ModelLatencyItem] = {}

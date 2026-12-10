@@ -40,6 +40,8 @@ _MODEL_ENTRY_GOLDEN: dict[str, type] = {
     "point_cost_sample_count": int,
     "today_users": int,
     "today_calls": int,
+    "recent_3d_users": int,
+    "recent_3d_calls": int,
     "recent_failure_rate": float,
     "recent_terminal_count": int,
     "active_tasks": int,
@@ -86,6 +88,8 @@ def test_model_entry_latency_fields_accept_int():
         point_cost_sample_count=12,
         today_users=25,
         today_calls=88,
+        recent_3d_users=64,
+        recent_3d_calls=240,
         recent_failure_rate=0.05,
         recent_terminal_count=20,
         active_tasks=3,
@@ -98,6 +102,8 @@ def test_model_entry_latency_fields_accept_int():
     assert entry["point_cost_sample_count"] == 12
     assert entry["today_users"] == 25
     assert entry["today_calls"] == 88
+    assert entry["recent_3d_users"] == 64
+    assert entry["recent_3d_calls"] == 240
     assert entry["recent_failure_rate"] == 0.05
     assert entry["recent_terminal_count"] == 20
     assert entry["active_tasks"] == 3
