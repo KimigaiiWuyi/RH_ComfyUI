@@ -120,7 +120,7 @@ channel_registry.register_binding("gpt-image-2", MyAzureChannel())
   INVALID_REQUEST / CAPABILITY 不写任何健康。
 - 状态:CLOSED →(连续失败 ≥ `Failure_Threshold`,0=不熔断)→ OPEN,
   冷却 `min(base·2^opens, max) ±20%` 抖动(base=`Circuit_Base_Cooldown` 30s,
-  max=`Circuit_Max_Cooldown` 1800s;AUTH_OR_QUOTA 起步 ×20);
+  max=`Circuit_Max_Cooldown` 900s;AUTH_OR_QUOTA 起步 ×20);
   到期 → HALF_OPEN 只放一个探测(lease 900s 自动释放);
   探测成功 → CLOSED 清零,失败 → 立即重 OPEN 且冷却翻倍。
 - `order_candidates(strict=...)` 排序 = [可探测的 HALF_OPEN(strict 下仅当
@@ -156,6 +156,13 @@ channel_registry.register_binding("gpt-image-2", MyAzureChannel())
   - `priority_snapshot()` 仅供调试,不进任何 HTTP 响应。
 - `run()` 先写健康再决策(strict 也记):INVALID_REQUEST 不记;参数类
   (`retryable=False`)不换源直接抛 —— 与旧语义一致。
+- **审核/版权拦截按 INVALID_REQUEST(轮询终态)**:`is_content_violation_message`
+  (`core/channels/failure.py`)对供应商失败文案做保守子串匹配(ark 错误目录
+  英文片段/错误码、网关安全拦截串、中文文案;故意不匹配裸「审核」/「版权」)。
+  Seedance 系异步视频任务只在 poll 终态 FAILED 才暴露审核/版权拒答,命中时
+  `kind` 翻为 INVALID_REQUEST(不换源、不计健康)而非 TASK_FAILED ——
+  因为同一段违规内容换一家通道必然再败(白烧钱),且健康通道不该被
+  用户内容熔断。gemini PROHIBITED_CONTENT 是同一口径的先例。
 - **请求钉扎**:`GenerationRequest.channel`(或 `params.channel`)指定
   `GET /models` 的 `channels[].name`。空 / `auto` = 上表负载均衡。
   指定名称则只走该通道名(同名多路仍可互切),不切到其它名称;

@@ -277,6 +277,33 @@ def test_invalid_request_no_failover_no_health():
     assert model.balancer().health_snapshot() == {}
 
 
+def _moderation_err(channel: str) -> ChannelError:
+    """轮询终态暴露的审核/版权拦截:INVALID_REQUEST + ACCEPTED。"""
+    return ChannelError(
+        "The input image may be related to copyright restrictions",
+        kind=FailureKind.INVALID_REQUEST,
+        phase=Phase.ACCEPTED,
+        channel=channel,
+    )
+
+
+def test_moderation_failure_no_failover_no_member_health():
+    """审核拦截:不换源;反复审核失败也不计 member 健康(不熔断)。
+
+    两通道都恒失败:若发生换源,一轮 run 会调满 2 次通道且最终抛
+    AllChannelsFailedError;round_robin 首轮轮换不影响总调用数口径。
+    """
+    a = _FakeChannel("a", errors=[_moderation_err("a") for _ in range(3)])
+    b = _FakeChannel("b", errors=[_moderation_err("b") for _ in range(3)])
+    model = _model(a, b)
+    for _ in range(3):
+        with pytest.raises(ChannelError) as ei:
+            asyncio.run(model.run(_request()))
+        assert ei.value.kind is FailureKind.INVALID_REQUEST
+    assert a.calls + b.calls == 3  # 每轮只打第一个候选:INVALID_REQUEST 立即 raise
+    assert model.balancer().health_snapshot() == {}
+
+
 def test_accepted_task_failed_nonstrict_fails_over_strict_raises():
     """上游受理后报失败(TASK_FAILED+ACCEPTED):非 strict 换源,strict 抛。"""
     err = ChannelError(

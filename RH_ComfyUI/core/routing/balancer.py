@@ -29,7 +29,7 @@ class BalancerConfig:
     # 兼容字段:base_cooldown 未显式给时作为冷却基数
     circuit_breaker_seconds: float = 30.0
     base_cooldown: Optional[float] = None
-    max_cooldown: float = 1800.0
+    max_cooldown: float = 900.0
     priority_stuck_seconds: float = 900.0  # priority_failover:在途超过该时长未交付 → 通道降级
     priority_queue_cap: int = 150  # priority_failover:恢复判定的负载基准(在途+本地排队)
     priority_recover_ratio: float = 0.2  # priority_failover:负载 < cap×ratio → 恢复
@@ -346,7 +346,7 @@ def _resolve_plugin_config() -> BalancerConfig:
     mode = "round_robin"
     threshold = 3
     base = 30.0
-    max_cool = 1800.0
+    max_cool = 900.0
     from ...rh_config.comfyui_config import PLUGIN_CONFIG
 
     raw_mode = PLUGIN_CONFIG.get_config("Load_Balance_Mode").data

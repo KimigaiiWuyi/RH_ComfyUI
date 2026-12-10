@@ -24,7 +24,7 @@ async def overview() -> ApiOk:
                 "mode": "round_robin",
                 "failure_threshold": 3,
                 "circuit_breaker_seconds": 30.0,
-                "max_cooldown": 1800.0,
+                "max_cooldown": 900.0,
             },
             "totals": {
                 "models": 32,

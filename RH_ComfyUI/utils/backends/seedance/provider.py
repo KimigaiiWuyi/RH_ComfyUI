@@ -753,7 +753,7 @@ class SeedanceProvider(ABC):
         last_status: Optional[NormalizedStatus] = None
         last_progress: Any = None
         poll_count = 0
-        from ....core.channels.failure import Phase, FailureKind
+        from ....core.channels.failure import Phase, FailureKind, is_content_violation_message
         from ....core.channels.polling import PollErrorTolerance
 
         tolerance = PollErrorTolerance(window_s=self.poll_error_window_s)
@@ -844,20 +844,26 @@ class SeedanceProvider(ABC):
                     # 自带的排查信息一并保留)。
                     vendor_msg = task.error or str(task.raw)
                     logger.warning(f"[Seedance:{self.name}] 任务 {task_id} 失败: {vendor_msg}\n  result:\n{raw_dump}")
+                    # 审核/版权拦截按 INVALID_REQUEST:换源必再败,且不该熔断健康通道
+                    violation = is_content_violation_message(vendor_msg)
+                    kind = FailureKind.INVALID_REQUEST if violation else FailureKind.TASK_FAILED
                     raise SeedanceProviderError(
                         vendor_msg,
                         code="TASK_FAILED",
-                        kind=FailureKind.TASK_FAILED,
+                        kind=kind,
                         phase=Phase.ACCEPTED,
                         provider=self.name,
                         user_message=vendor_msg,
                     )
                 if task.status == NormalizedStatus.EXPIRED:
                     logger.warning(f"[Seedance:{self.name}] 任务 {task_id} 已过期\n  result:\n{raw_dump}")
+                    # 过期文案本身命中审核拦截时才翻 INVALID_REQUEST(正常不会命中)
+                    violation = is_content_violation_message(task.error or "")
+                    kind = FailureKind.INVALID_REQUEST if violation else FailureKind.TASK_FAILED
                     raise SeedanceProviderError(
                         f"任务已过期:{task_id}",
                         code="TASK_EXPIRED",
-                        kind=FailureKind.TASK_FAILED,
+                        kind=kind,
                         phase=Phase.ACCEPTED,
                         provider=self.name,
                         user_message="生成任务已过期,请重试。",

@@ -108,8 +108,8 @@ PLUGIN_CONFIG_DEFAULT: Dict[str, GSC] = {
     "Circuit_Max_Cooldown": GsIntConfig(
         "熔断冷却上限(秒)",
         "指数退避的冷却秒数上限;到期进入半开,探测成功恢复。改动即刻生效。",
-        1800,
-        options=[300, 600, 1800, 3600],
+        900,
+        options=[300, 600, 900, 1800],
     ),
     "_divider_point": GsDivider(
         "积分规则",

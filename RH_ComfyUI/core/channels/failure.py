@@ -147,6 +147,44 @@ def http_status_retryable(status: int) -> bool:
     return classify_http_status(status, stage="other")[0] is not FailureKind.INVALID_REQUEST
 
 
+# 审核/版权拦截标记(小写子串,源自 ark 错误目录 + 网关安全拦截)。
+# 故意不收裸「审核」/「版权」:避免误伤「审核服务暂时不可用」这类上游故障。
+_CONTENT_VIOLATION_MARKERS: tuple[str, ...] = (
+    # ark 英文 message 片段
+    "may contain sensitive information",
+    "may be related to copyright restrictions",
+    "may contain severe violation",
+    "may contain violence information",
+    "may contain real person",
+    # ark 英文错误码(可能被拼进 message)
+    "sensitivecontentdetected",
+    "policyviolation",
+    "privacyinformation",
+    # 网关安全拦截
+    "rejected by the safety system",
+    "safety_violations",
+    # 中文文案
+    "内容未通过安全审核",
+    "内容审核未通过",
+    "审核未通过",
+    "可能包含敏感信息",
+    "涉及版权",
+    "包含违规内容",
+)
+
+
+def is_content_violation_message(message: str) -> bool:
+    """供应商失败文案是否命中内容审核/版权拦截(大小写不敏感子串)。
+
+    命中即应按 INVALID_REQUEST 分类:同一段违规内容换一家通道必然再败,
+    且健康通道不应被用户内容熔断。空/纯空白文案返回 False。
+    """
+    text = message.strip().lower()
+    if not text:
+        return False
+    return any(marker in text for marker in _CONTENT_VIOLATION_MARKERS)
+
+
 __all__ = [
     "FailureKind",
     "Phase",
@@ -158,4 +196,5 @@ __all__ = [
     "classify_http_status",
     "classify_transport",
     "http_status_retryable",
+    "is_content_violation_message",
 ]
