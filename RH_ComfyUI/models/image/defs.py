@@ -2398,10 +2398,14 @@ class Seedream55Def(Seedream55ImageModel):
                 ),
                 "ratio": PortSpec(
                     type=PortType.ENUM,
-                    default="9:16",
-                    values=["1:1", "16:9", "9:16", "4:3", "3:4", "3:2", "2:3", "21:9"],
+                    default="auto",
+                    values=["auto", "1:1", "16:9", "9:16", "4:3", "3:4", "3:2", "2:3", "21:9"],
                     title="宽高比",
-                    description=("输出宽高比,按官方推荐以自然语言拼进 prompt;显式 size 像素或图层拆分时忽略。"),
+                    description=(
+                        "输出宽高比;默认 auto 仅传 image_size 档位,由模型自适应(编辑时跟随参考图);"
+                        "选择标准比例时与 image_size 映射为官方像素(如 2K+16:9→2816x1584);"
+                        "显式 size 像素或图层拆分时忽略。"
+                    ),
                 ),
                 "image_size": PortSpec(
                     type=PortType.ENUM,

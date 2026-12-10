@@ -67,6 +67,10 @@ class ModelInfo(_Base):
     avg_point_cost: int | None = None
     median_point_cost: int | None = None
     point_cost_sample_count: int = 0
+    avg_unit_point_cost: float | None = None
+    median_unit_point_cost: float | None = None
+    point_cost_unit: str | None = None
+    unit_cost_sample_count: int = 0
     today_users: int = 0
     today_calls: int = 0
     recent_3d_users: int = 0
@@ -108,6 +112,10 @@ class ModelLatencyItem(_Base):
     avg_point_cost: int | None = None
     median_point_cost: int | None = None
     point_cost_sample_count: int = 0
+    avg_unit_point_cost: float | None = None
+    median_unit_point_cost: float | None = None
+    point_cost_unit: str | None = None
+    unit_cost_sample_count: int = 0
     today_users: int = 0
     today_calls: int = 0
     recent_3d_users: int = 0

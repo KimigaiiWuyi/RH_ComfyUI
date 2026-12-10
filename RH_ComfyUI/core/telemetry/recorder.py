@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import TYPE_CHECKING, Any, Optional
 from dataclasses import field, dataclass
 
@@ -132,13 +133,33 @@ async def record_dispatch(
     """
     try:
         from .latency import record_model_outcome
+        from .cost_units import resolve_live_unit_cost
 
         resolved_cost = point_cost if point_cost is not None else model.point_cost
+        unit_point_cost = None
+        cost_unit = None
+        resolved_audio_duration: Optional[int] = None
+        if status == "ok" and resolved_cost > 0:
+            unit_point_cost, cost_unit, media_dur = await asyncio.to_thread(
+                resolve_live_unit_cost,
+                request=request,
+                model=model,
+                output=output,
+                result=result,
+                point_cost=resolved_cost,
+            )
+            # 音乐与识别在终态回写实测音频秒数，供冷启动回填复算单位积分；
+            # 视频保留入参 duration_seconds（如 Seedance -1 样片复用依赖原值）。
+            if media_dur is not None and media_dur > 0.0 and request.task_type.value in ("music", "asr"):
+                resolved_audio_duration = max(1, round(media_dur))
+
         record_model_outcome(
             model.name,
             status=status,
             elapsed_ms=elapsed_ms,
             point_cost=resolved_cost,
+            unit_point_cost=unit_point_cost,
+            cost_unit=cost_unit,
             user_id=request.user_id or ctx.billing.user_id or "",
             is_resumed=_is_resumed_generation(output, result),
         )
@@ -165,6 +186,7 @@ async def record_dispatch(
             backend_key_prefix=key_prefix,
             record_id=record_id,
             point_cost=point_cost,
+            duration_seconds=resolved_audio_duration,
         )
     except Exception as e:  # noqa: BLE001 — 统计失败不能影响主流程(尤其是退款)
         logger.warning(f"[Telemetry] record_dispatch 失败(已忽略): {e}")

@@ -2237,6 +2237,7 @@ class RHComfyuiTaskRecord(SQLModel, table=True):
         request_body_json: Optional[str] = None,
         prompt: Optional[str] = None,
         refunded: Optional[bool] = None,
+        duration_seconds: Optional[int] = None,
     ) -> bool:
         """按主键更新任务记录(执行中 → 终态)。
 
@@ -2272,6 +2273,8 @@ class RHComfyuiTaskRecord(SQLModel, table=True):
             changes["prompt"] = str(prompt)[:4000]
         if refunded is not None:
             changes["refunded"] = bool(refunded)
+        if duration_seconds is not None and duration_seconds > 0:
+            changes["duration_seconds"] = int(duration_seconds)
         result = await session.execute(
             update(cls)
             .where(
@@ -2362,28 +2365,45 @@ class RHComfyuiTaskRecord(SQLModel, table=True):
         *,
         before_id: int | None = None,
         limit: int = 500,
-    ) -> list[tuple[int, str, str, int, int, str, int]]:
+    ) -> list[tuple[int, str, str, str, int, int, str, int, int | None, int, str]]:
         """按主键倒序取一页窄列供指标窗口冷启动回填，绝不读大 JSON 列。"""
         if limit <= 0:
             return []
         stmt = select(
             col(cls.id),
             col(cls.task_name),
+            col(cls.task_type),
             col(cls.status),
             col(cls.elapsed_ms),
             col(cls.point_cost),
             col(cls.user_id),
             col(cls.created_at),
+            col(cls.duration_seconds),
+            func.length(func.trim(col(cls.prompt))),
+            col(cls.saved_files_json),
         )
         if before_id is not None:
             stmt = stmt.where(col(cls.id) < before_id)
         stmt = stmt.order_by(col(cls.id).desc()).limit(limit)
         rows = (await session.execute(stmt)).all()
-        found: list[tuple[int, str, str, int, int, str, int]] = []
-        for raw_id, raw_name, raw_status, raw_elapsed, raw_cost, raw_user, raw_created in rows:
+        found: list[tuple[int, str, str, str, int, int, str, int, int | None, int, str]] = []
+        for (
+            raw_id,
+            raw_name,
+            raw_type,
+            raw_status,
+            raw_elapsed,
+            raw_cost,
+            raw_user,
+            raw_created,
+            raw_dur,
+            raw_prompt_len,
+            raw_saved,
+        ) in rows:
             if not isinstance(raw_id, int):
                 continue
             name = raw_name if isinstance(raw_name, str) else ""
+            task_type = raw_type if isinstance(raw_type, str) else ""
             status = raw_status if isinstance(raw_status, str) else ""
             elapsed = raw_elapsed if isinstance(raw_elapsed, int) and not isinstance(raw_elapsed, bool) else 0
             cost = raw_cost if isinstance(raw_cost, int) and not isinstance(raw_cost, bool) else 0
@@ -2392,7 +2412,28 @@ class RHComfyuiTaskRecord(SQLModel, table=True):
             if isinstance(raw_created, datetime):
                 dt = raw_created if raw_created.tzinfo is not None else raw_created.replace(tzinfo=timezone.utc)
                 created_ts = max(0, int(dt.timestamp()))
-            found.append((raw_id, name, status, elapsed, cost, user_id, created_ts))
+            duration = raw_dur if isinstance(raw_dur, int) and not isinstance(raw_dur, bool) else None
+            prompt_chars = (
+                raw_prompt_len
+                if isinstance(raw_prompt_len, int) and not isinstance(raw_prompt_len, bool) and raw_prompt_len > 0
+                else 0
+            )
+            saved_json = raw_saved if isinstance(raw_saved, str) else ""
+            found.append(
+                (
+                    raw_id,
+                    name,
+                    task_type,
+                    status,
+                    elapsed,
+                    cost,
+                    user_id,
+                    created_ts,
+                    duration,
+                    prompt_chars,
+                    saved_json,
+                )
+            )
         return found
 
     @classmethod

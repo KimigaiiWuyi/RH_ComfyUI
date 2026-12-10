@@ -130,24 +130,52 @@ def test_mapper_t2i_flat_body():
     assert "stream" not in body
 
 
-def test_mapper_ratio_hint_appended_in_tier_mode():
-    """档位模式:ratio 按官方推荐以自然语言拼进 prompt。"""
-    _, body = _run_mapper(_make_request(prompt="雪山", ratio="16:9", image_size="1K"))
-    assert "画面宽高比 16:9" in body["prompt"]
-    assert body["size"] == "1K"
+@pytest.mark.parametrize(
+    ("image_size", "ratio", "expected_size"),
+    [
+        ("1K", "16:9", "1424x800"),
+        ("1.5K", "16:9", "2048x1152"),
+        ("2K", "16:9", "2816x1584"),
+        ("2K", "9:16", "1584x2816"),
+        ("1.5K", "1:1", "1536x1536"),
+        ("2K", "21:9", "3136x1344"),
+    ],
+)
+def test_mapper_tier_and_ratio_resolves_to_exact_pixels(image_size, ratio, expected_size):
+    """图片生成:档位 + 标准 ratio 查官方 5.5 表构造精确 WxH,不污染 prompt。"""
+    _, body = _run_mapper(_make_request(prompt="雪山", ratio=ratio, image_size=image_size))
+    assert body["size"] == expected_size
+    assert body["prompt"] == "雪山"
+
+
+def test_mapper_ratio_auto_keeps_tier_without_prompt_hint():
+    """ratio=auto:仅发分辨率档位,prompt 原样透传(由模型自适应原图比例)。"""
+    _, body = _run_mapper(_make_request(prompt="雪山", ratio="auto", image_size="2K"))
+    assert body["size"] == "2K"
+    assert body["prompt"] == "雪山"
+
+
+def test_mapper_unlisted_ratio_falls_back_to_tier_and_prompt_hint():
+    """非标准自定义比例(表外):保留档位并回落方式 1 拼进 prompt。"""
+    _, body = _run_mapper(_make_request(prompt="雪山", ratio="5:4", image_size="2K"))
+    assert body["size"] == "2K"
+    assert body["prompt"] == "雪山,画面宽高比 5:4"
 
 
 def test_mapper_explicit_size_skips_ratio_hint():
-    """显式 WxH:ratio 不拼进 prompt,size 原样透传。"""
+    """显式 WxH:优先级高于 ratio,size 原样透传且不拼 prompt。"""
     _, body = _run_mapper(_make_request(prompt="雪山", ratio="16:9", size="2048x1152"))
     assert body["size"] == "2048x1152"
     assert body["prompt"] == "雪山"
 
 
 def test_mapper_size_field_accepts_tier():
-    """size 字段直接给档位串也合法(与上游 size 语义一致)。"""
+    """size 字段给档位串:无 ratio 透传档位,有标准 ratio 合成 WxH。"""
     _, body = _run_mapper(_make_request(size="1.5K"))
     assert body["size"] == "1.5K"
+
+    _, body2 = _run_mapper(_make_request(size="1.5K", ratio="16:9"))
+    assert body2["size"] == "2048x1152"
 
 
 def test_mapper_size_auto_ignored_in_generation():
@@ -289,6 +317,12 @@ def test_mapper_layer_size_auto_and_tier():
     req3 = _make_request(images=[_PNG], layer_decomposition=True, size="2048x2048")
     _, body3 = _run_mapper(req3)
     assert "x" not in body3["size"]  # 显式像素不进 wire
+
+    # 图层拆分即使传入 ratio=16:9,官方禁止 WxH 且比例跟随原图 → 仅发档位、不拼 prompt
+    req4 = _make_request(prompt="拆分主体", images=[_PNG], layer_decomposition=True, image_size="2K", ratio="16:9")
+    _, body4 = _run_mapper(req4)
+    assert body4["size"] == "2K"
+    assert body4["prompt"] == "拆分主体"
 
 
 def test_mapper_layer_response_multi_outputs():
@@ -473,6 +507,7 @@ def _model() -> Seedream55Def:
 
 def test_validate_t2i_ok():
     _model().validate(_make_request(prompt="ok"))
+    _model().validate(_make_request(prompt="ok", ratio="auto"))
 
 
 def test_validate_gen_requires_prompt():

@@ -238,8 +238,9 @@ async def seedream_mapper(request, api: "SeedreamAPI") -> NodeOutput:
 # ═══════════════════════════════════════════════════════════════════════
 #
 # 与 5.0 的差异:
-# - size 直接透传档位串("1K"/"1.5K"/"2K")或显式 "WxH";宽高比按官方推荐
-#   以自然语言写进 prompt(无 ratio 字段)。图层拆分场景仅档位或 "auto"。
+# - 图片生成场景:优先显式 WxH / width+height;否则 (1K/1.5K/2K + 标准 ratio)
+#   按官方 5.5 映射表直接构造精确 WxH(方式 2),auto/无 ratio 透传档位串。
+# - 图层拆分场景:官方仅支持档位 1K/1.5K/2K 或 auto,严禁传 WxH,比例跟随原图。
 # - 新增 layer_decomposition(1 底图 + ≤99 图层)、layer_decomposition_options
 #   (max_images 2~100 / text_recognition 富文本 OCR)、background(auto/
 #   transparent/opaque 原生 RGBA)、safety_identifier。
@@ -249,7 +250,42 @@ async def seedream_mapper(request, api: "SeedreamAPI") -> NodeOutput:
 
 _SEEDREAM55_TIERS = ("1K", "1.5K", "2K")
 _SEEDREAM55_BACKGROUNDS = ("auto", "transparent", "opaque")
+_SEEDREAM55_AUTO_RATIOS = ("auto", "adaptive")
 _SEEDREAM55_DEFAULT_MAX_IMAGES = 5
+
+# 官方 Seedream 5.5 图片生成像素映射表(1K/1.5K/2K × 8 种比例)
+_SEEDREAM_55_SIZE_MAP: dict[str, dict[str, str]] = {
+    "1K": {
+        "1:1": "1024x1024",
+        "4:3": "1152x864",
+        "3:4": "864x1152",
+        "16:9": "1424x800",
+        "9:16": "800x1424",
+        "3:2": "1248x832",
+        "2:3": "832x1248",
+        "21:9": "1568x672",
+    },
+    "1.5K": {
+        "1:1": "1536x1536",
+        "4:3": "1792x1344",
+        "3:4": "1344x1792",
+        "16:9": "2048x1152",
+        "9:16": "1152x2048",
+        "3:2": "1872x1248",
+        "2:3": "1248x1872",
+        "21:9": "2352x1008",
+    },
+    "2K": {
+        "1:1": "2048x2048",
+        "4:3": "2368x1776",
+        "3:4": "1776x2368",
+        "16:9": "2816x1584",
+        "9:16": "1584x2816",
+        "3:2": "2496x1664",
+        "2:3": "1664x2496",
+        "21:9": "3136x1344",
+    },
+}
 
 
 def _opt_int(raw: object) -> int | None:
@@ -284,18 +320,36 @@ def _norm_tier_55(raw: object, *, allow_auto: bool) -> str:
     return t if t in _SEEDREAM55_TIERS else "2K"
 
 
-def _resolve_size_55(params: Mapping[str, object], *, layer_mode: bool) -> str:
-    """上游 size 取值:params['size'](WxH/档位/auto) > width+height > image_size 档位。
+def _tier_with_ratio_55(tier: str, ratio: str) -> str:
+    """图片生成场景:标准比例按官方表转精确 WxH,auto/空/未知比例保留档位。"""
+    if not ratio or ratio.lower() in _SEEDREAM55_AUTO_RATIOS:
+        return tier
+    tier_map = _SEEDREAM_55_SIZE_MAP[tier] if tier in _SEEDREAM_55_SIZE_MAP else None
+    if tier_map is not None and ratio in tier_map:
+        return tier_map[ratio]
+    return tier
 
-    'WxH' 显式像素仅在图片生成场景有效;图层拆分只透传档位或 auto。
+
+def resolve_seedream55_size(
+    params: Mapping[str, object],
+    *,
+    layer_mode: bool,
+    ratio: str | None = None,
+) -> str:
+    """Seedream 5.5 上游 size 解析(宿主 mapper 与网关通道共用)。
+
+    图层拆分仅返回 1K/1.5K/2K/auto(官方禁止 WxH,比例跟随原图)。
+    图片生成优先 params['size'](WxH) > width+height > (档位 + ratio → WxH) > 档位。
     """
+    ratio_clean = ratio.strip() if isinstance(ratio, str) else ""
     raw = params["size"] if "size" in params else None
     if isinstance(raw, str):
         s = raw.strip()
         if s.lower() == "auto" and layer_mode:
             return "auto"
         if s.upper() in _SEEDREAM55_TIERS:
-            return s.upper()
+            tier = s.upper()
+            return tier if layer_mode else _tier_with_ratio_55(tier, ratio_clean)
         parts = s.lower().split("x")
         if not layer_mode and len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
             return f"{parts[0]}x{parts[1]}"
@@ -306,7 +360,27 @@ def _resolve_size_55(params: Mapping[str, object], *, layer_mode: bool) -> str:
     tier_raw = (
         params["image_size"] if "image_size" in params else (params["size_mode"] if "size_mode" in params else None)
     )
-    return _norm_tier_55(tier_raw, allow_auto=layer_mode)
+    tier = _norm_tier_55(tier_raw, allow_auto=layer_mode)
+    return tier if layer_mode else _tier_with_ratio_55(tier, ratio_clean)
+
+
+def resolve_seedream55_size_and_prompt(
+    params: Mapping[str, object],
+    *,
+    prompt: str,
+    layer_mode: bool,
+    ratio: str | None = None,
+) -> tuple[str, str]:
+    """返回 (上游 size, 最终 prompt);宿主 mapper 与网关通道共用,勿各写一份。
+
+    标准比例已转精确 WxH;仅表外自定义比例以文字写进 prompt(拆分/auto/WxH 不拼)。
+    """
+    size = resolve_seedream55_size(params, layer_mode=layer_mode, ratio=ratio)
+    ratio_clean = ratio.strip() if isinstance(ratio, str) else ""
+    if layer_mode or "x" in size or not ratio_clean or ratio_clean.lower() in _SEEDREAM55_AUTO_RATIOS:
+        return size, prompt
+    hint = f"画面宽高比 {ratio_clean}"
+    return size, (f"{prompt},{hint}" if prompt else hint)
 
 
 def _layer_manifest_entry(item: object) -> dict[str, object]:
@@ -327,7 +401,7 @@ async def seedream55_mapper(request, api: "SeedreamAPI") -> NodeOutput:
       - model:                vendor id(backend_model 注入)
       - image_size:           档位 "1K"/"1.5K"/"2K"/"auto"(auto 仅图层拆分;兼容 size_mode)
       - size:                 显式 "WxH"(仅图片生成,优先级高于档位)
-      - ratio:                宽高比(档位模式下拼进 prompt;显式 WxH / 图层拆分忽略)
+      - ratio:                宽高比(生成场景与档位合成官方 WxH;auto/拆分忽略)
       - layer_decomposition:  图层拆分开关
       - layer_max_images:     最大输出图片数 2~100(默认 5,含底图)
       - text_recognition:     富文本 OCR 返回开关(默认 False)
@@ -349,11 +423,9 @@ async def seedream55_mapper(request, api: "SeedreamAPI") -> NodeOutput:
     ratio_raw = params["ratio"] if "ratio" in params else None
     ratio = ratio_raw if isinstance(ratio_raw, str) and ratio_raw else request.ratio
 
-    prompt = request.prompt or ""
-    size = _resolve_size_55(params, layer_mode=layer_mode)
-    # 档位模式下宽高比用自然语言写进 prompt(官方推荐);显式 WxH / 图层拆分忽略
-    if not layer_mode and "x" not in size and ratio:
-        prompt = f"{prompt},画面宽高比 {ratio}" if prompt else f"画面宽高比 {ratio}"
+    size, prompt = resolve_seedream55_size_and_prompt(
+        params, prompt=request.prompt or "", layer_mode=layer_mode, ratio=ratio
+    )
 
     body: dict = {
         "model": model,
@@ -462,6 +534,8 @@ async def seedream55_mapper(request, api: "SeedreamAPI") -> NodeOutput:
 
 __all__ = [
     "resolve_seedream_size",
+    "resolve_seedream55_size",
+    "resolve_seedream55_size_and_prompt",
     "seedream55_mapper",
     "seedream_mapper",
 ]

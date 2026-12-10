@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import struct
 import asyncio
 from pathlib import Path
 from datetime import datetime, timezone
@@ -14,9 +15,12 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 
 from gsuid_core.app_life import app
 from RH_ComfyUI.rh_models import webapi  # noqa: F401
-from RH_ComfyUI.core.schema import NodeOutput, GenerationResult
+from RH_ComfyUI.core.schema import PortSpec, PortType, NodeOutput, GenerationResult, ProgressCallback
 from RH_ComfyUI.rh_models.api import invalidate_catalog_http_cache
-from RH_ComfyUI.utils.core.request import OutputType
+from RH_ComfyUI.core.schema.card import ModelCard
+from RH_ComfyUI.utils.core.request import TaskType, OutputType, GenerationRequest
+from RH_ComfyUI.core.base.generation import AIGCGenerationBase
+from RH_ComfyUI.core.channels.channel import LocalChannel, ChannelBinding
 from RH_ComfyUI.utils.database.models import RHComfyuiTaskRecord
 from RH_ComfyUI.core.telemetry.latency import (
     SNAPSHOT_SCHEMA_VERSION,
@@ -24,11 +28,20 @@ from RH_ComfyUI.core.telemetry.latency import (
     beijing_date_str,
     compute_median_int,
     compute_failure_rate,
+    compute_median_float,
     model_latency_tracker,
     compute_trimmed_mean_ms,
     compute_congestion_level,
+    compute_trimmed_mean_float,
 )
 from RH_ComfyUI.core.telemetry.recorder import _is_resumed_generation
+from RH_ComfyUI.core.telemetry.cost_units import (
+    count_output_images,
+    resolve_live_unit_cost,
+    count_saved_images_json,
+    extract_duration_from_raw,
+    extract_mp4_duration_seconds,
+)
 
 
 def test_trimmed_mean_resists_outliers_and_small_windows() -> None:
@@ -516,6 +529,8 @@ def test_http_latency_and_catalog_expose_metrics_and_congestion(tmp_path: Path) 
                 status="ok",
                 elapsed_ms=16_000,
                 point_cost=cost,
+                unit_point_cost=float(cost),
+                cost_unit="per_image",
                 user_id=f"u{i}",
             )
         for i in range(2):
@@ -535,6 +550,10 @@ def test_http_latency_and_catalog_expose_metrics_and_congestion(tmp_path: Path) 
         assert m_lat["avg_point_cost"] == 120
         assert m_lat["median_point_cost"] == 110
         assert m_lat["point_cost_sample_count"] == 4
+        assert m_lat["avg_unit_point_cost"] == 120.0
+        assert m_lat["median_unit_point_cost"] == 110.0
+        assert m_lat["point_cost_unit"] == "per_image"
+        assert m_lat["unit_cost_sample_count"] == 4
         assert m_lat["today_users"] == 6
         assert m_lat["today_calls"] == 6
         assert m_lat["recent_3d_users"] == 6
@@ -556,6 +575,10 @@ def test_http_latency_and_catalog_expose_metrics_and_congestion(tmp_path: Path) 
         assert entry["avg_point_cost"] == 120
         assert entry["median_point_cost"] == 110
         assert entry["point_cost_sample_count"] == 4
+        assert entry["avg_unit_point_cost"] == 120.0
+        assert entry["median_unit_point_cost"] == 110.0
+        assert entry["point_cost_unit"] == "per_image"
+        assert entry["unit_cost_sample_count"] == 4
         assert entry["today_users"] == 6
         assert entry["recent_3d_users"] == 6
         assert entry["recent_3d_calls"] == 6
@@ -574,3 +597,404 @@ def test_http_latency_and_catalog_expose_metrics_and_congestion(tmp_path: Path) 
         model_registry.clear()
         model_latency_tracker.reset_for_tests(snapshot_path=None)
         invalidate_catalog_http_cache()
+
+
+class _DurationMusicModel(AIGCGenerationBase):
+    modality = TaskType.MUSIC
+    card = ModelCard(description="duration music stub")
+    name = "duration_music_stub"
+    display_name = "Duration Music Stub"
+    point_cost = 20
+
+    def input_schema(self) -> dict[str, PortSpec]:
+        return {
+            "prompt": PortSpec(type=PortType.TEXT, required=True),
+            "duration": PortSpec(type=PortType.INTEGER, default=10),
+        }
+
+    def channel_bindings(self) -> list[ChannelBinding]:
+        return [ChannelBinding(channel=LocalChannel("local"))]
+
+    async def execute_on_channel(
+        self,
+        request: GenerationRequest,
+        binding: ChannelBinding,
+        *,
+        on_progress: ProgressCallback | None = None,
+    ) -> NodeOutput:
+        return NodeOutput(output_type="audio", data=b"")
+
+
+def _minimal_mp4_with_duration(seconds: float) -> bytes:
+    duration_units = int(seconds * 1000)
+    mvhd_payload = struct.pack(">B3sIIII", 0, b"\x00\x00\x00", 0, 0, 1000, duration_units)
+    mvhd_box = struct.pack(">I4s", 8 + len(mvhd_payload), b"mvhd") + mvhd_payload
+    return struct.pack(">I4s", 8 + len(mvhd_box), b"moov") + mvhd_box
+
+
+def _run_unit_cost_backfill(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    rows: list[RHComfyuiTaskRecord],
+    *,
+    write_v4_snapshot: bool = False,
+) -> tuple[ModelLatencyTracker, bool, Path]:
+    async def _run() -> tuple[ModelLatencyTracker, bool, Path]:
+        db_file = tmp_path / "unit_cost_backfill.db"
+        snap_path = tmp_path / "unit_cost_snap.json"
+        now_ts = int(datetime.now(timezone.utc).timestamp())
+        if write_v4_snapshot:
+            snap_path.write_text(
+                json.dumps(
+                    {
+                        "version": 4,
+                        "window_size": 10,
+                        "activity_window_hours": 72,
+                        "today_date": beijing_date_str(now_ts),
+                        "updated_at": now_ts,
+                        "models": {
+                            "vid_m": {
+                                "samples": [10_000],
+                                "cost_samples": [500],
+                                "outcomes": [1],
+                                "hourly_activity": {},
+                                "updated_at": now_ts,
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+        engine = create_async_engine(f"sqlite+aiosqlite:///{db_file.as_posix()}")
+        async with engine.begin() as conn:
+            await conn.run_sync(SQLModel.metadata.create_all)
+        maker = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+        async with maker() as session:
+            session.add_all(rows)
+            await session.commit()
+
+        from gsuid_core.utils.database import base_models
+
+        monkeypatch.setattr(base_models, "async_maker", maker)
+        monkeypatch.setattr(base_models, "read_async_maker", maker, raising=False)
+
+        tracker = ModelLatencyTracker(window_size=10, flush_interval_sec=3600.0)
+        tracker.reset_for_tests(snapshot_path=snap_path, now_ts=now_ts)
+        initial_load = await tracker.load_snapshot(now_ts=now_ts)
+        await tracker.backfill_from_database(page_size=5, max_scan_rows=100, now_ts=now_ts + 5)
+        await engine.dispose()
+        return tracker, initial_load, snap_path
+
+    return asyncio.run(_run())
+
+
+def test_unit_cost_float_aggregates() -> None:
+    assert compute_trimmed_mean_float([0.16, 0.18, 0.20]) == 0.18
+    assert compute_median_float([100.0, 150.0, 200.0, 250.0]) == 175.0
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ({"duration": 25}, 25.0),
+        ({"result": {"choices": [{"duration": 188270}]}}, 188.27),
+        ({"frames": 240, "framespersecond": 24}, 10.0),
+    ],
+)
+def test_extract_duration_from_raw_variants(raw: object, expected: float) -> None:
+    assert extract_duration_from_raw(raw) == pytest.approx(expected)
+
+
+def test_extract_mp4_duration_seconds_mvhd() -> None:
+    assert extract_mp4_duration_seconds(_minimal_mp4_with_duration(7.5)) == 7.5
+
+
+def test_output_image_counting() -> None:
+    png_a = b"\x89PNG\r\n\x1a\nAAAA"
+    png_b = b"\x89PNG\r\n\x1a\nBBBB"
+    out_multi = NodeOutput(
+        output_type="image",
+        data=png_a,
+        outputs={"same": png_a, "layer_1": png_b, "note": b"plain text"},
+    )
+    assert count_output_images(out_multi) == 2
+    assert count_saved_images_json('["image/1.png", "image/1_layer-01.png", "image/1_layer-02.png"]') == 3
+    assert count_saved_images_json("") == 1
+
+
+def test_live_video_cost_uses_raw_duration_over_negative_request() -> None:
+    from RH_ComfyUI.models.video.defs import Seedance25Def
+
+    req = GenerationRequest(task_type=TaskType.VIDEO, prompt="test", duration=-1)
+    out = NodeOutput(output_type="video", data=b"mp4", raw={"duration": 20})
+    unit_cost, unit, measured = resolve_live_unit_cost(
+        request=req,
+        model=Seedance25Def(),
+        output=out,
+        result=None,
+        point_cost=2000,
+    )
+    assert unit == "per_second"
+    assert unit_cost == pytest.approx(100.0)
+    assert measured == 20.0
+
+
+def test_live_music_cost_uses_raw_millisecond_duration() -> None:
+    from RH_ComfyUI.models.music.defs import AceStep15Def
+
+    req = GenerationRequest(task_type=TaskType.MUSIC, prompt="piano", duration=5)
+    out = NodeOutput(output_type="audio", data=b"", raw={"result": {"choices": [{"duration": 160000}]}})
+    unit_cost, unit, measured = resolve_live_unit_cost(
+        request=req,
+        model=AceStep15Def(),
+        output=out,
+        result=None,
+        point_cost=32,
+    )
+    assert unit == "per_second"
+    assert unit_cost == pytest.approx(0.2)
+    assert measured == pytest.approx(160.0)
+
+
+def test_live_speech_cost_is_per_1k_chars() -> None:
+    from RH_ComfyUI.models.music.defs import AceStep15Def
+
+    req = GenerationRequest(task_type=TaskType.SPEECH, prompt="你" * 200)
+    unit_cost, unit, measured = resolve_live_unit_cost(
+        request=req,
+        model=AceStep15Def(),
+        output=None,
+        result=None,
+        point_cost=7,
+    )
+    assert unit == "per_1k_chars"
+    assert unit_cost == pytest.approx(35.0)
+    assert measured is None
+
+
+def test_live_asr_cost_uses_metadata_duration() -> None:
+    from RH_ComfyUI.models.music.defs import AceStep15Def
+
+    req = GenerationRequest(task_type=TaskType.ASR, prompt="")
+    out = NodeOutput(output_type="text", data=b"hello", metadata={"duration_seconds": 30.0})
+    unit_cost, unit, measured = resolve_live_unit_cost(
+        request=req,
+        model=AceStep15Def(),
+        output=out,
+        result=None,
+        point_cost=2,
+    )
+    assert unit == "per_minute"
+    assert unit_cost == pytest.approx(4.0)
+    assert measured == 30.0
+
+
+def test_music_declared_duration_unparseable_output_is_not_measured() -> None:
+    req = GenerationRequest(task_type=TaskType.MUSIC, prompt="piano", duration=10)
+    out = NodeOutput(output_type="audio", data=b"\x00" * 64_000)
+    unit_cost, unit, measured = resolve_live_unit_cost(
+        request=req,
+        model=_DurationMusicModel(),
+        output=out,
+        result=None,
+        point_cost=20,
+    )
+    assert unit == "per_second"
+    assert unit_cost == pytest.approx(2.0)
+    assert measured is None
+
+
+def test_music_raw_duration_is_measured() -> None:
+    req = GenerationRequest(task_type=TaskType.MUSIC, prompt="piano", duration=10)
+    out = NodeOutput(output_type="audio", data=b"\x00" * 64_000, raw={"duration": 18})
+    unit_cost, unit, measured = resolve_live_unit_cost(
+        request=req,
+        model=_DurationMusicModel(),
+        output=out,
+        result=None,
+        point_cost=20,
+    )
+    assert unit == "per_second"
+    assert unit_cost == pytest.approx(20 / 18)
+    assert measured == 18.0
+
+
+def test_asr_unparseable_audio_size_guess_is_not_measured() -> None:
+    req = GenerationRequest(task_type=TaskType.ASR, prompt="", audio_payload=b"\x00" * 128_000)
+    unit_cost, unit, measured = resolve_live_unit_cost(
+        request=req,
+        model=_DurationMusicModel(),
+        output=NodeOutput(output_type="text", data=b"hello"),
+        result=None,
+        point_cost=4,
+    )
+    assert unit == "per_minute"
+    assert unit_cost == pytest.approx(30.0)
+    assert measured is None
+
+
+def test_backfill_video_unit_costs_and_snapshot_upgrade(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    rows = [
+        RHComfyuiTaskRecord(
+            user_id="u1",
+            task_type="video",
+            task_name="vid_m",
+            status="ok",
+            elapsed_ms=20_000,
+            point_cost=500,
+            duration_seconds=5,
+        ),
+        RHComfyuiTaskRecord(
+            user_id="u2",
+            task_type="video",
+            task_name="vid_m",
+            status="ok",
+            elapsed_ms=25_000,
+            point_cost=1500,
+            duration_seconds=10,
+        ),
+        RHComfyuiTaskRecord(
+            user_id="u3",
+            task_type="video",
+            task_name="vid_m",
+            status="ok",
+            elapsed_ms=30_000,
+            point_cost=2000,
+            duration_seconds=-1,
+        ),
+    ]
+    tracker, initial_load, snap_path = _run_unit_cost_backfill(
+        tmp_path,
+        monkeypatch,
+        rows,
+        write_v4_snapshot=True,
+    )
+    assert initial_load is False
+
+    summary = tracker.get_summary("vid_m")
+    assert summary is not None
+    assert summary["point_cost_unit"] == "per_second"
+    assert summary["unit_cost_sample_count"] == 2
+    assert summary["avg_unit_point_cost"] == 125.0
+    assert summary["median_unit_point_cost"] == 125.0
+
+    reloaded = ModelLatencyTracker(window_size=10, flush_interval_sec=3600.0)
+    reloaded.reset_for_tests(snapshot_path=snap_path)
+    assert asyncio.run(reloaded.load_snapshot()) is True
+    reloaded_summary = reloaded.get_summary("vid_m")
+    assert reloaded_summary is not None
+    assert reloaded_summary["point_cost_unit"] == "per_second"
+    assert reloaded_summary["avg_unit_point_cost"] == 125.0
+
+
+def test_backfill_image_unit_costs_split_layers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    rows = [
+        RHComfyuiTaskRecord(
+            user_id="u1",
+            task_type="image",
+            task_name="img_m",
+            status="ok",
+            elapsed_ms=10_000,
+            point_cost=40,
+            saved_files_json='["image/a.png"]',
+        ),
+        RHComfyuiTaskRecord(
+            user_id="u2",
+            task_type="image",
+            task_name="img_m",
+            status="ok",
+            elapsed_ms=12_000,
+            point_cost=80,
+            saved_files_json='["image/b.png","image/b_1.png","image/b_2.png","image/b_3.png"]',
+        ),
+    ]
+    tracker, _, _ = _run_unit_cost_backfill(tmp_path, monkeypatch, rows)
+    summary = tracker.get_summary("img_m")
+    assert summary is not None
+    assert summary["point_cost_unit"] == "per_image"
+    assert summary["unit_cost_sample_count"] == 2
+    assert summary["avg_unit_point_cost"] == 30.0
+    assert summary["median_unit_point_cost"] == 30.0
+
+
+def test_backfill_speech_unit_costs_use_prompt_chars(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    rows = [
+        RHComfyuiTaskRecord(
+            user_id="u1",
+            task_type="speech",
+            task_name="tts_m",
+            status="ok",
+            elapsed_ms=2_000,
+            point_cost=6,
+            prompt="文" * 200,
+        ),
+        RHComfyuiTaskRecord(
+            user_id="u2",
+            task_type="speech",
+            task_name="tts_m",
+            status="ok",
+            elapsed_ms=2_000,
+            point_cost=4,
+            prompt="字" * 100,
+        ),
+    ]
+    tracker, _, _ = _run_unit_cost_backfill(tmp_path, monkeypatch, rows)
+    summary = tracker.get_summary("tts_m")
+    assert summary is not None
+    assert summary["point_cost_unit"] == "per_1k_chars"
+    assert summary["unit_cost_sample_count"] == 2
+    assert summary["avg_unit_point_cost"] == 35.0
+    assert summary["median_unit_point_cost"] == 35.0
+
+
+def test_backfill_asr_unit_costs_use_duration_minutes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    rows = [
+        RHComfyuiTaskRecord(
+            user_id="u1",
+            task_type="asr",
+            task_name="asr_m",
+            status="ok",
+            elapsed_ms=1_500,
+            point_cost=2,
+            duration_seconds=30,
+        ),
+    ]
+    tracker, _, _ = _run_unit_cost_backfill(tmp_path, monkeypatch, rows)
+    summary = tracker.get_summary("asr_m")
+    assert summary is not None
+    assert summary["point_cost_unit"] == "per_minute"
+    assert summary["unit_cost_sample_count"] == 1
+    assert summary["avg_unit_point_cost"] == 4.0
+
+
+def test_backfill_music_unit_costs_skip_legacy_default_duration(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rows = [
+        RHComfyuiTaskRecord(
+            user_id="u1",
+            task_type="music",
+            task_name="mus_m",
+            status="ok",
+            elapsed_ms=15_000,
+            point_cost=20,
+            duration_seconds=5,
+        ),
+        RHComfyuiTaskRecord(
+            user_id="u2",
+            task_type="music",
+            task_name="mus_m",
+            status="ok",
+            elapsed_ms=15_000,
+            point_cost=20,
+            duration_seconds=100,
+        ),
+    ]
+    tracker, _, _ = _run_unit_cost_backfill(tmp_path, monkeypatch, rows)
+    summary = tracker.get_summary("mus_m")
+    assert summary is not None
+    assert summary["point_cost_unit"] == "per_second"
+    assert summary["unit_cost_sample_count"] == 1
+    assert summary["avg_unit_point_cost"] == 0.2

@@ -131,6 +131,10 @@ class ModelEntry:
     avg_point_cost: Optional[int] = None
     median_point_cost: Optional[int] = None
     point_cost_sample_count: int = 0
+    avg_unit_point_cost: Optional[float] = None
+    median_unit_point_cost: Optional[float] = None
+    point_cost_unit: Optional[str] = None
+    unit_cost_sample_count: int = 0
     today_users: int = 0
     today_calls: int = 0
     recent_3d_users: int = 0
@@ -170,6 +174,30 @@ class ModelEntry:
         point_cost_sample_count = (
             cost_cnt_raw
             if isinstance(cost_cnt_raw, int) and not isinstance(cost_cnt_raw, bool) and cost_cnt_raw >= 0
+            else 0
+        )
+        avg_unit_raw = data["avg_unit_point_cost"] if "avg_unit_point_cost" in data else None
+        avg_unit_point_cost = (
+            round(float(avg_unit_raw), 2)
+            if isinstance(avg_unit_raw, (int, float))
+            and not isinstance(avg_unit_raw, bool)
+            and float(avg_unit_raw) > 0.0
+            else None
+        )
+        med_unit_raw = data["median_unit_point_cost"] if "median_unit_point_cost" in data else None
+        median_unit_point_cost = (
+            round(float(med_unit_raw), 2)
+            if isinstance(med_unit_raw, (int, float))
+            and not isinstance(med_unit_raw, bool)
+            and float(med_unit_raw) > 0.0
+            else None
+        )
+        unit_raw = data["point_cost_unit"] if "point_cost_unit" in data else None
+        point_cost_unit = unit_raw.strip() if isinstance(unit_raw, str) and unit_raw.strip() else None
+        unit_cnt_raw = data["unit_cost_sample_count"] if "unit_cost_sample_count" in data else 0
+        unit_cost_sample_count = (
+            unit_cnt_raw
+            if isinstance(unit_cnt_raw, int) and not isinstance(unit_cnt_raw, bool) and unit_cnt_raw >= 0
             else 0
         )
         users_raw = data["today_users"] if "today_users" in data else 0
@@ -237,6 +265,10 @@ class ModelEntry:
             avg_point_cost=avg_point_cost,
             median_point_cost=median_point_cost,
             point_cost_sample_count=point_cost_sample_count,
+            avg_unit_point_cost=avg_unit_point_cost,
+            median_unit_point_cost=median_unit_point_cost,
+            point_cost_unit=point_cost_unit,
+            unit_cost_sample_count=unit_cost_sample_count,
             today_users=today_users,
             today_calls=today_calls,
             recent_3d_users=recent_3d_users,
@@ -495,6 +527,10 @@ def _apply_runtime_metrics_to_entries(entries: list[ModelEntry]) -> None:
             entry.avg_point_cost = summary["avg_point_cost"]
             entry.median_point_cost = summary["median_point_cost"]
             entry.point_cost_sample_count = summary["point_cost_sample_count"]
+            entry.avg_unit_point_cost = summary["avg_unit_point_cost"]
+            entry.median_unit_point_cost = summary["median_unit_point_cost"]
+            entry.point_cost_unit = summary["point_cost_unit"]
+            entry.unit_cost_sample_count = summary["unit_cost_sample_count"]
             entry.today_users = summary["today_users"]
             entry.today_calls = summary["today_calls"]
             entry.recent_3d_users = summary["recent_3d_users"]

@@ -392,6 +392,7 @@ async def record_task(
     request_body: Optional[dict[str, Any]] = None,
     record_id: Optional[int] = None,
     point_cost: Optional[int] = None,
+    duration_seconds: Optional[int] = None,
 ) -> Optional[int]:
     """记录/更新任务终态。
 
@@ -443,6 +444,7 @@ async def record_task(
                 point_cost=cost,
                 request_body_json=request_body_json,
                 prompt=prompt_final,
+                duration_seconds=duration_seconds,
             )
             if ok:
                 try:
@@ -476,6 +478,8 @@ async def record_task(
             request_body_json=request_body_json,
         )
         kwargs["prompt"] = prompt_final
+        if duration_seconds is not None and duration_seconds > 0:
+            kwargs["duration_seconds"] = int(duration_seconds)
         new_id: int = await RHComfyuiTaskRecord.insert_task_record(**kwargs)
         try:
             from .stats_cache import invalidate_stats_cache

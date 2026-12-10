@@ -38,6 +38,10 @@ _MODEL_ENTRY_GOLDEN: dict[str, type] = {
     "avg_point_cost": type(None),  # Optional[int], 默认 None
     "median_point_cost": type(None),  # Optional[int], 默认 None
     "point_cost_sample_count": int,
+    "avg_unit_point_cost": type(None),  # Optional[float], 默认 None
+    "median_unit_point_cost": type(None),  # Optional[float], 默认 None
+    "point_cost_unit": type(None),  # Optional[str], 默认 None
+    "unit_cost_sample_count": int,
     "today_users": int,
     "today_calls": int,
     "recent_3d_users": int,
@@ -86,6 +90,10 @@ def test_model_entry_latency_fields_accept_int():
         avg_point_cost=104,
         median_point_cost=102,
         point_cost_sample_count=12,
+        avg_unit_point_cost=104.5,
+        median_unit_point_cost=102.0,
+        point_cost_unit="per_image",
+        unit_cost_sample_count=12,
         today_users=25,
         today_calls=88,
         recent_3d_users=64,
@@ -100,6 +108,10 @@ def test_model_entry_latency_fields_accept_int():
     assert entry["avg_point_cost"] == 104
     assert entry["median_point_cost"] == 102
     assert entry["point_cost_sample_count"] == 12
+    assert entry["avg_unit_point_cost"] == 104.5
+    assert entry["median_unit_point_cost"] == 102.0
+    assert entry["point_cost_unit"] == "per_image"
+    assert entry["unit_cost_sample_count"] == 12
     assert entry["today_users"] == 25
     assert entry["today_calls"] == 88
     assert entry["recent_3d_users"] == 64

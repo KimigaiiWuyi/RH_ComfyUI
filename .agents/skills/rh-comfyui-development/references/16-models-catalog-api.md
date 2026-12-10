@@ -73,6 +73,10 @@
       "avg_point_cost": 63,
       "median_point_cost": 62,
       "point_cost_sample_count": 60,
+      "avg_unit_point_cost": 63.0,
+      "median_unit_point_cost": 62.0,
+      "point_cost_unit": "per_image",
+      "unit_cost_sample_count": 60,
       "today_users": 128,
       "today_calls": 420,
       "recent_failure_rate": 0.0333,
@@ -84,6 +88,15 @@
   ]
 }
 ```
+
+单位积分字段与 `avg_point_cost` 系列并列,口径如下:
+
+| 字段 | 类型 | 含义 |
+|---|---|---|
+| `avg_unit_point_cost` | float/null | 最近成功样本的单位积分截尾均值,保留 2 位小数;样本不足或无法归一化时为 null |
+| `median_unit_point_cost` | float/null | 最近成功样本的单位积分中位数;无样本时为 null |
+| `point_cost_unit` | string/null | 归一化单位:`per_second`(video/music)、`per_1k_chars`(speech)、`per_minute`(asr)、`per_image`(image)、`per_task`(其他) |
+| `unit_cost_sample_count` | int | 参与单位积分统计的最近成功样本数,窗口最多 60 次 |
 
 多通道模型的 `channels[]` 会有多条。Seedance 除 `ark` / `runninghub` 外,外部注入常见
 `gateway_slot1_seedance` 这类**实例名**;钉扎必须抄 `name`,不要传家族 `gateway`。

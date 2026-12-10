@@ -47,6 +47,11 @@ def _duration_from_mutagen(audio_bytes: bytes) -> Optional[float]:
     return None
 
 
+def probe_audio_duration_seconds(audio_bytes: bytes) -> Optional[float]:
+    """仅从音频元数据探测时长(秒);无法解析时返回 None,不做大小估算。"""
+    return _duration_from_mutagen(audio_bytes)
+
+
 def _duration_from_size(audio_bytes: bytes) -> float:
     """按文件大小估算音频时长(秒)。
 
@@ -89,6 +94,7 @@ def estimate_fish_asr_points(audio_bytes: Optional[bytes]) -> int:
 __all__ = [
     "POINTS_PER_AUDIO_HOUR",
     "POINTS_PER_AUDIO_SECOND",
+    "probe_audio_duration_seconds",
     "estimate_audio_duration_seconds",
     "calculate_asr_points",
     "estimate_fish_asr_points",
