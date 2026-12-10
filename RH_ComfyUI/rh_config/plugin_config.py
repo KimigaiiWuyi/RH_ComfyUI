@@ -27,9 +27,10 @@ PLUGIN_CONFIG_DEFAULT: Dict[str, GSC] = {
         "非 RunningHub 供应商通道（ark / gateway / aifoundation / azure / kling / fishaudio / "
         "minimax / gemini-image / gpt-image-2 / mimo 等）使用此基线；"
         "本地 ComfyUI 工作流自带 max_concurrency=1，会被 (model, channel) 闸自动收窄为 1。"
+        "priority_failover 策略下建议 ≥ Priority_Queue_Cap。"
         "改动即刻生效",
-        10,
-        options=[5, 10, 20, 50],
+        100,
+        options=[10, 50, 100, 150],
     ),
     "RH_Channel_Concurrency": GsIntConfig(
         "RunningHub 共享并发数（rh_app / runninghub / comfyui 共用一把闸）",
@@ -62,10 +63,34 @@ PLUGIN_CONFIG_DEFAULT: Dict[str, GSC] = {
     ),
     "Load_Balance_Mode": GsStrConfig(
         "负载均衡策略",
-        "round_robin=轮询分发; weighted=加权随机(官方直连权重高); least_failures=优先选连续失败最少的。"
+        "round_robin=轮询分发; weighted=加权随机(官方直连权重高); least_failures=优先选连续失败最少的;"
+        "priority_failover=优先权重最高的通道;其任一任务超过拥堵阈值未交付时新请求转投低权重,"
+        "该任务交付或其负载降到恢复比例以下再切回。"
         "仅同一模型有多个通道同时可用时生效。改动即刻生效。",
         "round_robin",
-        options=["round_robin", "weighted", "least_failures"],
+        options=["round_robin", "weighted", "least_failures", "priority_failover"],
+    ),
+    "Priority_Stuck_Minutes": GsIntConfig(
+        "priority_failover 拥堵阈值(分钟)",
+        "某通道任一在途任务超过该时长未交付,即判定该通道拥堵降级,新请求转投低权重通道。"
+        "仅 priority_failover 策略生效。改动即刻生效。",
+        15,
+        options=[5, 10, 15, 30],
+    ),
+    "Priority_Queue_Cap": GsIntConfig(
+        "priority_failover 队列容量上限",
+        "恢复判定的负载基准:负载 = 在途 + 本地排队;负载低于 上限×恢复比例 时通道切回权重优先。"
+        "Channel_Concurrency 应 ≥ 该上限,否则在途数永远到不了上限,恢复判定失真。"
+        "仅 priority_failover 策略生效。改动即刻生效。",
+        150,
+        options=[50, 100, 150, 300],
+    ),
+    "Priority_Recover_Percent": GsIntConfig(
+        "priority_failover 恢复比例(%)",
+        "通道负载降到 队列容量上限×该比例 以下时视为恢复,新请求切回权重最高的通道。"
+        "仅 priority_failover 策略生效。改动即刻生效。",
+        20,
+        options=[10, 20, 30, 50],
     ),
     "Failure_Threshold": GsStrConfig(
         "熔断阈值",

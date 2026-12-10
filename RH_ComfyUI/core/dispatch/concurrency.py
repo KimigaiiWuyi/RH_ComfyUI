@@ -1,6 +1,6 @@
 """并发闸 — 两层两档优先级闸（前台 <= 0 优先插队 + 后台 > 0 槽位上限保护）。
 
-  1. 供应商全局闸：key=channel.name，上限 Channel_Concurrency（默认 10），
+  1. 供应商全局闸：key=channel.name，上限 Channel_Concurrency（默认 100），
      防同一供应商被多模型一起打爆。
      例外：RunningHub 相关通道（runninghub / rh_app / comfyui）共用同一把闸
      （key="rh"），上限 RH_Channel_Concurrency（默认 1）。
@@ -232,7 +232,7 @@ def _limit_for_pool_key(pool_key: str) -> int:
     """并发上限（按归一化后的通道池 key）：RH 共享池一档，其余供应商一档。"""
     if pool_key == _RH_SHARED_KEY:
         return _read_int_config("RH_Channel_Concurrency", 1)
-    return _read_int_config("Channel_Concurrency", 10)
+    return _read_int_config("Channel_Concurrency", 100)
 
 
 def _channel_limit(channel_name: str) -> int:
@@ -242,7 +242,7 @@ def _channel_limit(channel_name: str) -> int:
 
 def _channel_baseline() -> int:
     """非 RH 供应商闸基线（兼容旧调用/测试名）。"""
-    return _read_int_config("Channel_Concurrency", 10)
+    return _read_int_config("Channel_Concurrency", 100)
 
 
 def _pair_limit(model: object, channel_name: str = "") -> int:

@@ -96,7 +96,7 @@ elapsed_ms / error / request_body_json / extra_params_json`。
 ## 5.4 并发闸(core/dispatch/concurrency.py)
 
 - 两层两档优先级并发闸（`_PriorityGate`）：
-  1. 供应商全局闸（`channel_slot`，key=`channel.name`，上限 `Channel_Concurrency`，默认 10；`runninghub / rh_app / comfyui` 归一至共享池 `rh`，上限 `RH_Channel_Concurrency`，默认 1）；
+  1. 供应商全局闸（`channel_slot`，key=`channel.name`，上限 `Channel_Concurrency`，默认 100；`runninghub / rh_app / comfyui` 归一至共享池 `rh`，上限 `RH_Channel_Concurrency`，默认 1）；
   2. 模型×通道闸（`channel_slot_for_model`，上限 `min(通道基线, model.max_concurrency)`）。
 - **两档前后台隔离**：调度优先级严格归一为两档 —— `dispatch_priority <= 0` 为交互式前台（tier=0），`dispatch_priority > 0` 为后台批量任务（tier=1），同档内严格 FIFO。
   - `limit >= 2` 时按 `FG_Reserved_Slots`（默认 `0` = 自动 `max(1, limit // 3)`）为前台预留槽位，后台上限 `bg_limit = max(1, limit - fg_reserved)`；`channel_has_capacity` 同步感知 `bg_limit`；

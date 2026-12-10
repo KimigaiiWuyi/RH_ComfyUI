@@ -411,7 +411,7 @@ SERVICE_CONFIG_DEFAULT: Dict[str, GSC] = {
             "api_key": GsStrConfig("API Key", "供应商访问令牌(作 Bearer)", "", secret=True),
             "weight": GsStrConfig(
                 "负载权重",
-                "weighted 负载均衡策略下的相对权重(≥1 的整数;数值越大分到的请求越多);其他策略下不生效",
+                "weighted / priority_failover 策略下的相对权重(≥1 的整数;越大优先级越高、分到请求越多);其他策略不生效",
                 "1",
                 options=["1", "2", "3", "5"],
             ),

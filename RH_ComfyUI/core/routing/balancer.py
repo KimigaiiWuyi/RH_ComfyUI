@@ -15,6 +15,8 @@ import threading
 from typing import Union, Callable, Optional
 from dataclasses import dataclass
 
+from gsuid_core.logger import logger
+
 from ..channels.health import AttemptLease, CircuitState, ChannelHealth
 from ..channels.channel import ChannelBinding, ProviderChannel
 from ..channels.failure import FAILOVER_SAFE_PHASES, Phase, FailureKind
@@ -22,15 +24,27 @@ from ..channels.failure import FAILOVER_SAFE_PHASES, Phase, FailureKind
 
 @dataclass
 class BalancerConfig:
-    mode: str = "round_robin"  # round_robin / weighted / least_failures
+    mode: str = "round_robin"  # round_robin / weighted / least_failures / priority_failover
     failure_threshold: int = 3  # 连续失败 N 次后熔断;0=不熔断
     # 兼容字段:base_cooldown 未显式给时作为冷却基数
     circuit_breaker_seconds: float = 30.0
     base_cooldown: Optional[float] = None
     max_cooldown: float = 1800.0
+    priority_stuck_seconds: float = 900.0  # priority_failover:在途超过该时长未交付 → 通道降级
+    priority_queue_cap: int = 150  # priority_failover:恢复判定的负载基准(在途+本地排队)
+    priority_recover_ratio: float = 0.2  # priority_failover:负载 < cap×ratio → 恢复
 
     def cooldown_base(self) -> float:
         return self.base_cooldown if self.base_cooldown is not None else self.circuit_breaker_seconds
+
+
+def _default_channel_load(channel_name: str) -> int:
+    """在途 + 本地排队;函数内惰性导入,避免 routing ↔ dispatch 循环依赖。"""
+    from ..dispatch.concurrency import channel_load_snapshot, channel_waiting_snapshot
+
+    load = channel_load_snapshot([channel_name])
+    waiting = channel_waiting_snapshot([channel_name])
+    return load[channel_name]["inflight"] + waiting[channel_name]
 
 
 def _member_key(scope: str, member: str) -> tuple[str, str, str]:
@@ -56,13 +70,21 @@ class LoadBalancer:
         config_resolver: Optional[Callable[[], BalancerConfig]] = None,
         health: Optional[ChannelHealth] = None,
         clock: Optional[Callable[[], float]] = None,
+        load_resolver: Optional[Callable[[str], int]] = None,
     ) -> None:
         self._config = config or BalancerConfig()
         self._config_resolver = config_resolver
         self._lock = threading.Lock()
         self._rr_index: dict[str, int] = {}
         self._failures: dict[tuple[str, str], int] = {}  # least_failures 排序参考
-        self._health = health or ChannelHealth(clock=clock or time.monotonic)
+        self._clock = clock or time.monotonic
+        self._health = health or ChannelHealth(clock=self._clock)
+        self._load_resolver = load_resolver or _default_channel_load
+        # priority_failover 滞留跟踪:token → (通道名, 开始时刻);全局跨模型按通道名聚合
+        self._pf_attempts: dict[int, tuple[str, float]] = {}
+        self._pf_acknowledged: set[int] = set()
+        self._pf_degraded: set[str] = set()
+        self._pf_token_seq = 0
 
     @property
     def health(self) -> ChannelHealth:
@@ -122,7 +144,8 @@ class LoadBalancer:
     def _strategy_order(self, *, scope: str, pool: list[ChannelBinding]) -> list[ChannelBinding]:
         if not pool:
             return pool
-        mode = self.config.mode
+        config = self.config
+        mode = config.mode
         if mode == "round_robin":
             with self._lock:
                 idx = self._rr_index.get(scope, 0) % len(pool)
@@ -137,7 +160,110 @@ class LoadBalancer:
         if mode == "least_failures":
             with self._lock:
                 return sorted(pool, key=lambda c: self._failures.get((scope, c.channel.name), 0))
+        if mode == "priority_failover":
+            return self._priority_order(scope=scope, pool=pool, config=config)
         return pool
+
+    def _priority_order(
+        self, *, scope: str, pool: list[ChannelBinding], config: BalancerConfig
+    ) -> list[ChannelBinding]:
+        """权重降序,同权重 round_robin;降级(拥堵)通道稳定移到非降级之后。"""
+        by_weight: dict[int, list[ChannelBinding]] = {}
+        for c in pool:
+            by_weight.setdefault(max(c.channel.weight, 1), []).append(c)
+        ordered: list[ChannelBinding] = []
+        with self._lock:
+            for weight in sorted(by_weight, reverse=True):
+                group = by_weight[weight]
+                key = f"{scope}#w{weight}"
+                idx = self._rr_index.get(key, 0) % len(group)
+                self._rr_index[key] = idx + 1
+                ordered.extend(group[idx:] + group[:idx])
+        degraded_names: set[str] = set()
+        seen: set[str] = set()
+        for c in ordered:
+            name = c.channel.name
+            if name in seen:
+                continue
+            seen.add(name)
+            if self._pf_evaluate(name, config):
+                degraded_names.add(name)
+        normal = [c for c in ordered if c.channel.name not in degraded_names]
+        deprioritized = [c for c in ordered if c.channel.name in degraded_names]
+        return normal + deprioritized
+
+    # ═════════════ priority_failover 滞留跟踪(全模式都记录,切换策略即刻生效) ═════════════
+
+    def attempt_started(self, *, channel_name: str) -> int:
+        """一次 execute_on_channel 开始时登记(进闸之后,排队等待不计入)。"""
+        with self._lock:
+            self._pf_token_seq += 1
+            token = self._pf_token_seq
+            self._pf_attempts[token] = (channel_name, self._clock())
+        return token
+
+    def attempt_finished(self, token: int) -> None:
+        with self._lock:
+            self._pf_attempts.pop(token, None)
+            self._pf_acknowledged.discard(token)
+
+    def _pf_evaluate(self, channel_name: str, config: BalancerConfig) -> bool:
+        """惰性评估通道是否降级;只在 priority_failover 决策时被调用。
+
+        有滞留未确认任务且负载 < cap×ratio → 确认(ack)并不再降级;
+        已确认的任务交付前不再重复触发,只有新滞留才会再次降级。
+        """
+        now = self._clock()
+        recover_below = config.priority_recover_ratio * config.priority_queue_cap
+        load: Optional[int] = None
+        recovered: Optional[str] = None
+        with self._lock:
+            stuck = [
+                (token, started)
+                for token, (ch, started) in self._pf_attempts.items()
+                if ch == channel_name
+                and now - started >= config.priority_stuck_seconds
+                and token not in self._pf_acknowledged
+            ]
+            if stuck:
+                load = self._load_resolver(channel_name)
+                if load < recover_below:
+                    for token, _ in stuck:
+                        self._pf_acknowledged.add(token)
+                    if channel_name in self._pf_degraded:
+                        recovered = "load"
+                    stuck = []
+            degraded = bool(stuck)
+            was_degraded = channel_name in self._pf_degraded
+            if degraded:
+                self._pf_degraded.add(channel_name)
+            else:
+                self._pf_degraded.discard(channel_name)
+            if recovered is None and was_degraded and not degraded:
+                recovered = "delivered"
+        if degraded and not was_degraded:
+            oldest = max(now - started for _, started in stuck)
+            logger.warning(
+                f"[priority_failover] 通道 {channel_name} 降级:负载 {load},最老滞留任务 {oldest:.0f}s 未交付"
+            )
+        elif recovered is not None:
+            logger.info(f"[priority_failover] 通道 {channel_name} 恢复权重优先(reason={recovered})")
+        return degraded
+
+    def priority_snapshot(self) -> dict[str, dict[str, Union[int, float, bool]]]:
+        """滞留跟踪快照(调试用;不进任何 HTTP 响应)。"""
+        now = self._clock()
+        out: dict[str, dict[str, Union[int, float, bool]]] = {}
+        with self._lock:
+            names = {ch for ch, _ in self._pf_attempts.values()} | self._pf_degraded
+            for name in names:
+                ages = [now - started for ch, started in self._pf_attempts.values() if ch == name]
+                out[name] = {
+                    "open_attempts": len(ages),
+                    "oldest_age_seconds": max(ages) if ages else 0.0,
+                    "degraded": name in self._pf_degraded,
+                }
+        return out
 
     def begin_attempt(self, *, scope: str, channel: ProviderChannel) -> AttemptLease | None:
         """占用本次尝试的探测令牌;HALF_OPEN 令牌已被占 → None(调用方跳过)。"""
@@ -249,11 +375,26 @@ def _resolve_plugin_config() -> BalancerConfig:
     v = _float_key("Circuit_Max_Cooldown")
     if v is not None and v > 0:
         max_cool = v
+    stuck = 900.0
+    queue_cap = 150
+    recover_ratio = 0.2
+    v = _float_key("Priority_Stuck_Minutes")
+    if v is not None and v > 0:
+        stuck = v * 60.0
+    v = _float_key("Priority_Queue_Cap")
+    if v is not None and v > 0:
+        queue_cap = int(v)
+    v = _float_key("Priority_Recover_Percent")
+    if v is not None and v > 0:
+        recover_ratio = v / 100.0
     return BalancerConfig(
         mode=mode,
         failure_threshold=threshold,
         base_cooldown=base,
         max_cooldown=max_cool,
+        priority_stuck_seconds=stuck,
+        priority_queue_cap=queue_cap,
+        priority_recover_ratio=recover_ratio,
     )
 
 

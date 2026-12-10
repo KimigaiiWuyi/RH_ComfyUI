@@ -373,7 +373,7 @@ class AIGCGenerationBase(ABC):
            LB 投到它头上被 ``validate_spec`` 抛 ``UNSUPPORTED_RESOLUTION``
            后 ``retryable=False`` 整单失败)。
         2. **LoadBalancer 排序** —— 只在有能力承接的候选里 round_robin /
-           weighted / least_failures;熔断统计同理只看子集。
+           weighted / least_failures / priority_failover;熔断统计同理只看子集。
         """
         self.validate(request)
         # 内联图 Pillow 归一化必须进 rh-img-prep 池,否则 10MB PNG 冻死全站 HTTP(C-46)
@@ -513,7 +513,12 @@ class AIGCGenerationBase(ABC):
                                     await notify_vendor_create_starting()
                                     vendor_create_notified = True
                                 _reset_attempt_vendor_binding()
-                                output = await self.execute_on_channel(request, binding, on_progress=on_progress)
+                                # priority_failover 滞留跟踪:进闸后才计时,排队等待不算滞留
+                                pf_token = self.balancer().attempt_started(channel_name=binding.channel.name)
+                                try:
+                                    output = await self.execute_on_channel(request, binding, on_progress=on_progress)
+                                finally:
+                                    self.balancer().attempt_finished(pf_token)
                     except ChannelError as e:
                         last_error = e
                         phase = _attempt_phase(e)

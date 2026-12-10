@@ -134,6 +134,26 @@ channel_registry.register_binding("gpt-image-2", MyAzureChannel())
   `last_phase` / `opens` 及 `group:<名>` 条目。
 - 策略与阈值读 PLUGIN_CONFIG 通用键 `Load_Balance_Mode` / `Failure_Threshold` /
   `Circuit_Base_Cooldown` / `Circuit_Max_Cooldown`,每次决策实时读取。
+- **四种策略**(`Load_Balance_Mode`,仅 CLOSED 桶内排序,熔断/节流桶语义不变):
+  - `round_robin`:按 scope 轮询;
+  - `weighted`:**只有第一抽**按权重随机,其余候选跟在后面(不是加权分布全序);
+  - `least_failures`:按 member 连续失败数升序;
+  - `priority_failover`:按 `channel.weight` 降序,同权重内部轮询;
+    某通道**任一在途任务**超过 `Priority_Stuck_Minutes`(默认 15 分钟)未交付,
+    该通道降级 —— 排序时稳定移到非降级通道之后,新请求转投低权重通道。
+    滞留任务本身不重路由(上游已受理)。恢复条件二选一:
+    (a) 滞留任务交付(成功/失败/取消);(b) 通道负载(在途+本地排队)
+    < `Priority_Queue_Cap`(默认 150)× `Priority_Recover_Percent`(默认 20%)
+    —— 负载恢复后已滞留任务被 ack,不再重复触发,只有**新**滞留才再次降级。
+    降级/恢复转换打日志(`[priority_failover]`)。
+- priority_failover 注意:
+  - 滞留统计是**进程内**计数,重启清零;`resume_poll` 恢复的任务不计入;
+  - 跟踪按 `channel.name` 全局聚合(跨模型/跨 scope),全模式都记录,
+    切换策略即刻生效;`attempt_started/finished` 在两层并发闸**之内**,
+    排队等待不算滞留;
+  - `Channel_Concurrency` 应 ≥ `Priority_Queue_Cap`,否则在途数永远到不了
+    上限,负载恢复判定失真;
+  - `priority_snapshot()` 仅供调试,不进任何 HTTP 响应。
 - `run()` 先写健康再决策(strict 也记):INVALID_REQUEST 不记;参数类
   (`retryable=False`)不换源直接抛 —— 与旧语义一致。
 - **请求钉扎**:`GenerationRequest.channel`(或 `params.channel`)指定

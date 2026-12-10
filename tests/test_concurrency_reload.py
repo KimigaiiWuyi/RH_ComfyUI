@@ -1,7 +1,7 @@
 """并发闸热更新与两档优先级 — Channel / RH_Channel / (model, channel) 闸
 
 新架构:
-  1. 供应商全局闸 key=channel.name,上限 Channel_Concurrency(默认 10)
+  1. 供应商全局闸 key=channel.name,上限 Channel_Concurrency(默认 100)
      例外:runninghub / rh_app / comfyui 归一到共享 key=`rh`,
      上限 RH_Channel_Concurrency(默认 1)——共用同一 RH 账户配额,必须串行化排队
   2. (model, channel) 闸 key=(model.name, channel.name),
@@ -84,9 +84,9 @@ def test_channel_gate_hot_reload_and_default(monkeypatch):
     sem2 = conc._get_channel_semaphore("fishaudio")
     assert sem2 is not sem1 and sem2.limit == 20  # 热更新换新闸
 
-    # 缺省/非法配置回落默认 Channel_Concurrency=10;空通道名归入 "unknown"
+    # 缺省/非法配置回落默认 Channel_Concurrency=100;空通道名归入 "unknown"
     monkeypatch.setattr(cfgmod, "PLUGIN_CONFIG", _FakeCfg())
-    assert conc._get_channel_semaphore("fishaudio").limit == 10
+    assert conc._get_channel_semaphore("fishaudio").limit == 100
     assert conc._get_channel_semaphore("") is conc._get_channel_semaphore("unknown")
 
     # RH 缺省回落 RH_Channel_Concurrency=1

@@ -110,7 +110,7 @@ catalog-only 键(`frame_mode` / `image_size` / `task_mode` 等)从
 
 | 键 | 用途 |
 |---|---|
-| `Channel_Concurrency` / `RH_Channel_Concurrency` | 非 RH 供应商并发上限（默认 10）与 RH 共享池并发上限（默认 1，改配置原地热更新，见 05 章 5.4） |
+| `Channel_Concurrency` / `RH_Channel_Concurrency` | 非 RH 供应商并发上限（默认 100）与 RH 共享池并发上限（默认 1，改配置原地热更新，见 05 章 5.4） |
 | `FG_Reserved_Slots` | 前台预留并发槽数（默认 0=自动 `max(1, limit // 3)`，仅 `limit >= 2` 生效；约束 `dispatch_priority > 0` 后台任务不占满通道，见 05 章 5.4） |
 | `Dispatch_Timeout` | 单任务超时预算(秒,默认 3600,0=不限;覆盖排队+执行全程,超时退款,见 05 章 5.1) |
 | `Dry_Run` | 全局干跑(拦截**全部**模型出站请求,抛 `DryRunInterrupt` 终止并退款;改完即生效) |
