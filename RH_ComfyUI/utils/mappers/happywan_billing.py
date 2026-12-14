@@ -1,20 +1,20 @@
 """HappyWan 动态积分计价与结算。
 
-阿里云百炼官方按量价表(人民币,1 积分 = 1 分钱 = CNY × 100,向上取整):
+阿里云百炼官方按量价表(统一按华北2北京人民币刊例价,1 积分 = 1 分钱 = CNY × 100,向上取整):
   费用 = 输入视频时长 × 输入单价 + 输出视频时长 × 输出单价
-  单价由输出视频分辨率与业务空间区域决定;开关音频同价;任务失败不计费。
+  单价由输出视频分辨率与模型档位决定;开关音频同价;任务失败不计费。
 
-  北京 / 全球(其它非新加坡区域):
+  happywan 标准版(输入与输出同价):
     - 480P: 0.30 元/s (30 积分/s)
     - 720P: 0.60 元/s (60 积分/s)
     - 1080P: 1.20 元/s (120 积分/s)
 
-  新加坡国际站(主机名含 ap-southeast 或 dashscope-intl):
-    - 480P: 0.37471 元/s
-    - 720P: 0.74942 元/s
-    - 1080P: 1.49884 元/s
+  happywan-prime 优速版(输入单价为输出 6 折):
+    - 480P: 输入 0.27 / 输出 0.45 元/s
+    - 720P: 输入 0.54 / 输出 0.90 元/s
+    - 1080P: 输入 1.08 / 输出 1.80 元/s
 
-point_cost 仅作静态兜底(1080p × 5s = 600)。
+point_cost 仅作静态兜底(happywan 1080p×5s=600; happywan-prime 1080p×5s=900)。
 """
 
 from __future__ import annotations
@@ -24,20 +24,19 @@ from urllib.parse import urlsplit
 from collections.abc import Mapping, Sequence
 
 from .seedance_billing import resolve_input_video_duration
-from ..backends.dashscope.config import dashscope_workspace_credentials
 
 _YUAN_TO_POINTS = Decimal("100")
 
-# resolution -> 元/秒(输入与输出同价)
-_CN_RATES: dict[str, Decimal] = {
-    "480p": Decimal("0.30"),
-    "720p": Decimal("0.60"),
-    "1080p": Decimal("1.20"),
+# resolution -> (输入单价, 输出单价) 元/秒(统一按华北2北京刊例价)
+_CN_RATES: dict[str, tuple[Decimal, Decimal]] = {
+    "480p": (Decimal("0.30"), Decimal("0.30")),
+    "720p": (Decimal("0.60"), Decimal("0.60")),
+    "1080p": (Decimal("1.20"), Decimal("1.20")),
 }
-_INTL_RATES: dict[str, Decimal] = {
-    "480p": Decimal("0.37471"),
-    "720p": Decimal("0.74942"),
-    "1080p": Decimal("1.49884"),
+_PRIME_RATES: dict[str, tuple[Decimal, Decimal]] = {
+    "480p": (Decimal("0.27"), Decimal("0.45")),
+    "720p": (Decimal("0.54"), Decimal("0.90")),
+    "1080p": (Decimal("1.08"), Decimal("1.80")),
 }
 
 _DEFAULT_RESOLUTION = "1080p"
@@ -61,16 +60,20 @@ def happywan_region(base_url: str) -> str:
     return "cn"
 
 
-def _resolved_base(base_url: str | None) -> str:
-    if base_url is not None and base_url.strip():
-        return base_url.strip()
-    creds = dashscope_workspace_credentials()
-    return creds.base_url or ""
+def _is_prime_model(model: str | None) -> bool:
+    return (model or "").strip().lower() == "happywan-prime"
 
 
-def _rate_for(resolution: str, *, base_url: str | None = None) -> Decimal:
-    table = _INTL_RATES if happywan_region(_resolved_base(base_url)) == "intl" else _CN_RATES
-    return table[resolution]
+def _rates_for(
+    resolution: str,
+    *,
+    model: str = "happywan",
+    base_url: str | None = None,
+) -> tuple[Decimal, Decimal]:
+    _ = base_url
+    if _is_prime_model(model):
+        return _PRIME_RATES[resolution]
+    return _CN_RATES[resolution]
 
 
 def _norm_resolution(resolution: str | int | None) -> str:
@@ -135,13 +138,14 @@ def calculate_happywan_points(
     input_video_duration: float = 0.0,
     task_mode: str = "",
     base_url: str | None = None,
+    model: str = "happywan",
 ) -> int:
-    """纯函数:输入/输出时长 × 输出分辨率单价 → 积分(向上取整,最小 1)。"""
+    """纯函数:输入时长 × 输入单价 + 输出时长 × 输出单价 → 积分(向上取整,最小 1)。"""
     res = _norm_resolution(resolution)
-    rate = _rate_for(res, base_url=base_url)
+    in_rate, out_rate = _rates_for(res, model=model, base_url=base_url)
     in_s = _clamp_input_seconds(max(0.0, float(input_video_duration)))
     out_s = _resolve_output_seconds(duration, input_seconds=in_s, task_mode=task_mode)
-    yuan = (Decimal(str(in_s)) + Decimal(str(out_s))) * rate
+    yuan = Decimal(str(in_s)) * in_rate + Decimal(str(out_s)) * out_rate
     return _yuan_to_points(yuan)
 
 
@@ -153,6 +157,7 @@ def estimate_happywan_points(
     input_video_duration: float | None = None,
     task_mode: str = "",
     base_url: str | None = None,
+    model: str = "happywan",
 ) -> int:
     """供 model.estimate_cost 与 /models/estimate 调用。"""
     in_s = resolve_input_video_duration(
@@ -165,6 +170,7 @@ def estimate_happywan_points(
         input_video_duration=in_s,
         task_mode=task_mode,
         base_url=base_url,
+        model=model,
     )
 
 
@@ -194,6 +200,7 @@ def settle_happywan_points(
     video_refs: Sequence[object] | None = None,
     input_video_duration: float | None = None,
     base_url: str | None = None,
+    model: str = "happywan",
 ) -> int | None:
     """按上游实际 usage 结算积分;无有效视频时长时返回 None 维持预扣。
 
@@ -208,7 +215,7 @@ def settle_happywan_points(
         raw_usage = _dict_of(usage["vendor_usage"] if "vendor_usage" in usage else None)
 
     res = _resolution_from_usage(usage, raw_usage, fallback_resolution)
-    rate = _rate_for(res, base_url=base_url)
+    in_rate, out_rate = _rates_for(res, model=model, base_url=base_url)
 
     out_s = _to_float(raw_usage["output_video_duration"] if "output_video_duration" in raw_usage else None)
     if out_s is None:
@@ -226,13 +233,25 @@ def settle_happywan_points(
                 input_video_duration=input_video_duration,
             )
         )
-        yuan = (Decimal(str(resolved_in)) + Decimal(str(out_s))) * rate
+        yuan = Decimal(str(resolved_in)) * in_rate + Decimal(str(out_s)) * out_rate
         return _yuan_to_points(yuan)
 
-    # DashScope raw_usage 仅带合计 duration(含输入+输出)时直接按总秒结算
+    # DashScope raw_usage 仅带合计 duration(含输入+输出)时按已知输入拆分结算
     raw_total = _to_float(raw_usage["duration"] if "duration" in raw_usage else None)
     if raw_total is not None and raw_total > 0:
-        yuan = Decimal(str(raw_total)) * rate
+        if in_rate == out_rate:
+            return _yuan_to_points(Decimal(str(raw_total)) * out_rate)
+        known_in = (
+            max(0.0, in_s)
+            if in_s is not None and in_s >= 0
+            else resolve_input_video_duration(
+                list(video_refs) if video_refs else None,
+                input_video_duration=input_video_duration,
+            )
+        )
+        in_part = min(raw_total, known_in)
+        out_part = raw_total - in_part
+        yuan = Decimal(str(in_part)) * in_rate + Decimal(str(out_part)) * out_rate
         return _yuan_to_points(yuan)
 
     # fal / 通用渠道仅报顶层输出 duration 时叠加已知输入视频时长
@@ -242,7 +261,7 @@ def settle_happywan_points(
             list(video_refs) if video_refs else None,
             input_video_duration=input_video_duration,
         )
-        yuan = (Decimal(str(resolved_in)) + Decimal(str(top_out))) * rate
+        yuan = Decimal(str(resolved_in)) * in_rate + Decimal(str(top_out)) * out_rate
         return _yuan_to_points(yuan)
 
     return None

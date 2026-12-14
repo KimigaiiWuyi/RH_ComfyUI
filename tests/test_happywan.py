@@ -9,7 +9,7 @@ from RH_ComfyUI.core.dispatch import resume as resume_mod
 from RH_ComfyUI.rh_models.api import estimate_model_points
 from RH_ComfyUI.core.base.errors import ChannelError, ValidationError
 from RH_ComfyUI.core.schema.types import MediaRef, MediaKind, ContentItem, ContentItemType
-from RH_ComfyUI.models.video.defs import HappyWanDef
+from RH_ComfyUI.models.video.defs import HappyWanDef, HappyWanPrimeDef
 from RH_ComfyUI.core.schema.request import TaskType, GenerationRequest
 from RH_ComfyUI.core.channels.channel import ChannelBinding
 from RH_ComfyUI.core.channels.failure import Phase, FailureKind
@@ -29,6 +29,7 @@ from RH_ComfyUI.utils.mappers.happywan_billing import (
 )
 from RH_ComfyUI.utils.backends.dashscope.config import (
     DASHSCOPE_MODEL_HAPPYWAN,
+    DASHSCOPE_MODEL_HAPPYWAN_PRIME,
     ProviderCredentials,
     is_generic_dashscope_url,
     normalize_workspace_base_url,
@@ -43,8 +44,8 @@ from RH_ComfyUI.utils.backends.seedance.provider import NormalizedTask, Normaliz
 # ── 计费与结算 ──
 
 
-def test_happywan_billing_exact_rates(monkeypatch: pytest.MonkeyPatch) -> None:
-    """1 积分 = 1 分钱: 北京/全球 480p=30/s, 720p=60/s, 1080p=120/s; 新加坡走国际档。"""
+def test_happywan_billing_exact_rates() -> None:
+    """统一按华北2北京计费: 480p=30/s, 720p=60/s, 1080p=120/s。"""
     cn_url = "https://ws1.cn-beijing.maas.aliyuncs.com/api/v1"
     sg_url = "https://ws1.ap-southeast-1.maas.aliyuncs.com/api/v1"
     assert happywan_region(cn_url) == "cn"
@@ -52,42 +53,28 @@ def test_happywan_billing_exact_rates(monkeypatch: pytest.MonkeyPatch) -> None:
     assert happywan_region(sg_url) == "intl"
     assert happywan_region("https://dashscope-intl.aliyuncs.com/api/v1") == "intl"
 
+    # 无论 base_url 为何区域,统一走华北2北京费率
     assert calculate_happywan_points("480p", 5, base_url=cn_url) == 150
     assert calculate_happywan_points("720p", 5, base_url=cn_url) == 300
     assert calculate_happywan_points("1080p", 5, base_url=cn_url) == 600
     assert calculate_happywan_points("1080P", 45, base_url=cn_url) == 5400
-    # 输入 + 输出时长叠加
     assert calculate_happywan_points("720p", 10, input_video_duration=5.0, base_url=cn_url) == 900
-    assert calculate_happywan_points("1080p", 45, input_video_duration=45.0, base_url=cn_url) == 10800
-
-    # 新加坡国际站: 480P=0.37471, 720P=0.74942, 1080P=1.49884 元/s (向上取整)
-    assert calculate_happywan_points("480p", 5, base_url=sg_url) == 188
-    assert calculate_happywan_points("720p", 5, base_url=sg_url) == 375
-    assert calculate_happywan_points("1080p", 5, base_url=sg_url) == 750
-    assert calculate_happywan_points("1080p", 45, input_video_duration=45.0, base_url=sg_url) == 13490
-
-    # 不显式传 base_url 时自动读当前 DashScope 业务空间配置区域
-    monkeypatch.setattr(
-        "RH_ComfyUI.utils.mappers.happywan_billing.dashscope_workspace_credentials",
-        lambda: ProviderCredentials(enabled=True, api_key="k", base_url=sg_url),
-    )
-    assert estimate_happywan_points("1080p", 5) == 750
-    assert settle_happywan_points({"raw_usage": {"output_video_duration": 5.0, "SR": 1080}}, "1080p") == 750
+    assert calculate_happywan_points("1080p", 45, input_video_duration=45.0, base_url=sg_url) == 10800
+    assert estimate_happywan_points("1080p", 5) == 600
+    assert settle_happywan_points({"raw_usage": {"output_video_duration": 5.0, "SR": 1080}}, "1080p") == 600
 
 
 def test_happywan_billing_auto_and_edit_duration() -> None:
-    cn_url = "https://ws1.cn-beijing.maas.aliyuncs.com/api/v1"
-    # duration=-1 无参考视频按 15s 代理预留
-    assert estimate_happywan_points("720p", -1, base_url=cn_url) == 900
-    # duration=-1 有 8s 输入视频: 输出跟输入(8s) + 输入(8s) = 16s × 60 = 960
-    assert estimate_happywan_points("720p", -1, input_video_duration=8.0, base_url=cn_url) == 960
-    # edit 模式强制按输入视频时长估输出
-    assert estimate_happywan_points("1080p", 5, input_video_duration=6.0, task_mode="edit", base_url=cn_url) == 1440
+    # duration=-1 无参考视频按 15s 代理预留: 15 * 60 = 900
+    assert estimate_happywan_points("720p", -1) == 900
+    # duration=-1 有 8s 输入视频: (8+8) * 60 = 960
+    assert estimate_happywan_points("720p", -1, input_video_duration=8.0) == 960
+    # edit 模式强制按输入视频时长估输出: (6+6) * 120 = 1440
+    assert estimate_happywan_points("1080p", 5, input_video_duration=6.0, task_mode="edit") == 1440
 
 
 def test_happywan_settle_dashscope_and_fal_usage() -> None:
-    cn_url = "https://ws1.cn-beijing.maas.aliyuncs.com/api/v1"
-    # DashScope usage 含精确输入输出时长与 SR
+    # DashScope usage 含精确输入输出时长与 SR: 10 * 60 = 600
     ds_usage: dict[str, object] = {
         "raw_usage": {
             "input_video_duration": 4.5,
@@ -96,31 +83,26 @@ def test_happywan_settle_dashscope_and_fal_usage() -> None:
             "SR": 720,
         }
     }
-    assert settle_happywan_points(ds_usage, "1080p", base_url=cn_url) == 600
+    assert settle_happywan_points(ds_usage, "1080p") == 600
 
-    # DashScope 仅报总 duration
+    # DashScope 仅报总 duration: 12 * 30 = 360
     ds_total: dict[str, object] = {"raw_usage": {"duration": 12.0, "SR": 480}}
-    assert settle_happywan_points(ds_total, "1080p", base_url=cn_url) == 360
+    assert settle_happywan_points(ds_total, "1080p") == 360
 
-    # FAL 顶层 duration 是输出秒数,需叠加已知输入视频时长
+    # FAL 顶层 duration 是输出秒数,需叠加已知输入视频时长: (4+6) * 60 = 600
     fal_usage: dict[str, object] = {"duration": 6.0, "provider": "fal"}
-    assert settle_happywan_points(fal_usage, "720p", input_video_duration=4.0, base_url=cn_url) == 600
+    assert settle_happywan_points(fal_usage, "720p", input_video_duration=4.0) == 600
 
     # 无视频时长时返回 None 维持预扣
-    assert settle_happywan_points({"raw_usage": {"totalTokens": 3072}}, "1080p", base_url=cn_url) is None
+    assert settle_happywan_points({"raw_usage": {"totalTokens": 3072}}, "1080p") is None
 
 
 @pytest.mark.asyncio
-async def test_happywan_def_estimate_and_point_range(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(
-        "RH_ComfyUI.utils.mappers.happywan_billing.dashscope_workspace_credentials",
-        lambda: ProviderCredentials(
-            enabled=True, api_key="k", base_url="https://ws1.cn-beijing.maas.aliyuncs.com/api/v1"
-        ),
-    )
+async def test_happywan_def_estimate_and_point_range() -> None:
     model = HappyWanDef()
     assert model.name == "happywan"
-    assert model.point_range() == (60, 13490)
+    assert model.point_cost == 600
+    assert model.point_range() == (60, 10800)
 
     req = GenerationRequest(
         task_type=TaskType.VIDEO,
@@ -141,7 +123,7 @@ async def test_happywan_def_estimate_and_point_range(monkeypatch: pytest.MonkeyP
     )
     assert est["is_dynamic"] is True
     assert est["point_cost"] == 450
-    assert est["point_range"] == {"min": 60, "max": 13490}
+    assert est["point_range"] == {"min": 60, "max": 10800}
 
 
 # ── 业务空间专属域名配置 ──
@@ -683,3 +665,101 @@ async def test_extensible_kling_api_and_resume_channel(monkeypatch: pytest.Monke
         assert captured_auths == ["Bearer partner-token"]
     finally:
         channel_registry.unregister("kling-4.0", binding.channel.name)
+
+
+# ── HappyWan Prime (优速版) ──
+
+
+def test_happywan_prime_billing_and_settlement() -> None:
+    """happywan-prime 统一按华北2北京分项单价(输入为输出 6 折)。"""
+    cn_url = "https://ws1.cn-beijing.maas.aliyuncs.com/api/v1"
+    sg_url = "https://ws1.ap-southeast-1.maas.aliyuncs.com/api/v1"
+
+    assert calculate_happywan_points("480p", 5, base_url=cn_url, model="happywan-prime") == 225
+    assert calculate_happywan_points("720p", 5, base_url=cn_url, model="happywan-prime") == 450
+    assert calculate_happywan_points("1080p", 5, base_url=cn_url, model="happywan-prime") == 900
+    assert calculate_happywan_points("1080p", 45, base_url=sg_url, model="happywan-prime") == 8100
+    # 输入(6 折) + 输出分项叠加: 5*0.54 + 10*0.90 = 11.70 元 = 1170 积分
+    assert calculate_happywan_points("720p", 10, input_video_duration=5.0, model="happywan-prime") == 1170
+    # 最大档: 45*1.08 + 45*1.80 = 129.60 元 = 12960 积分
+    assert calculate_happywan_points("1080p", 45, input_video_duration=45.0, model="happywan-prime") == 12960
+
+    # DashScope usage 含输入输出明细: 4*1.08 + 6*1.80 = 15.12 元 = 1512 积分
+    ds_usage: dict[str, object] = {
+        "raw_usage": {
+            "input_video_duration": 4.0,
+            "output_video_duration": 6.0,
+            "duration": 10.0,
+            "SR": 1080,
+        }
+    }
+    assert settle_happywan_points(ds_usage, "720p", model="happywan-prime") == 1512
+    # DashScope 仅报总 duration 时结合已知输入拆分: 4*0.54 + 6*0.90 = 7.56 元 = 756 积分
+    assert (
+        settle_happywan_points(
+            {"raw_usage": {"duration": 10.0, "SR": 720}},
+            "1080p",
+            input_video_duration=4.0,
+            model="happywan-prime",
+        )
+        == 756
+    )
+
+
+@pytest.mark.asyncio
+async def test_happywan_prime_def_channel_wire_and_resume(monkeypatch: pytest.MonkeyPatch) -> None:
+    model = HappyWanPrimeDef()
+    assert model.name == "happywan-prime"
+    assert model.node.backend_model == "happywan-prime"
+    assert model.point_cost == 900
+    assert model.point_range() == (90, 12960)
+
+    # 仅绑定 DashScope(不挂 fal),vendor_model 为 happywan-prime
+    bindings = model.channel_bindings()
+    ch_names = [b.channel.name for b in bindings]
+    assert "dashscope" in ch_names
+    assert "fal" not in ch_names
+    ds_binding = next(b for b in bindings if b.channel.name == "dashscope")
+    assert ds_binding.vendor_model == "happywan-prime"
+
+    # DashScope_Enabled_Models 独立门控 happywan vs happywan-prime
+    cfg_map: dict[str, object] = {
+        "HappyHorse_Enable_dashscope": True,
+        "HappyHorse_apikey_dashscope": "test-key",
+        "DashScope_Workspace_BaseURL": "https://ws-abc.cn-beijing.maas.aliyuncs.com/api/v1",
+        "DashScope_Enabled_Models": [DASHSCOPE_MODEL_HAPPYWAN],
+    }
+    monkeypatch.setattr("RH_ComfyUI.utils.backends.dashscope.config._cfg", lambda k: cfg_map.get(k))
+    assert await ds_binding.channel.check_available() is False
+    cfg_map["DashScope_Enabled_Models"] = [DASHSCOPE_MODEL_HAPPYWAN, DASHSCOPE_MODEL_HAPPYWAN_PRIME]
+    assert await ds_binding.channel.check_available() is True
+
+    # Wire body 仅 model 变为 happywan-prime,其余字段与 happywan 一致
+    provider = HappyWanProvider(api_key="test-key", base_url="https://ws-abc.cn-beijing.maas.aliyuncs.com/api/v1")
+    req = GenerationRequest(
+        task_type=TaskType.VIDEO,
+        prompt="赛博霓虹街道",
+        resolution="720p",
+        ratio="16:9",
+        duration=8,
+    )
+    model.validate(req)
+    spec = classify_happywan(req)
+    _, _, _, body = await provider.render_create(spec, model=ds_binding.vendor_model)
+    assert body["model"] == "happywan-prime"
+    assert body["parameters"]["resolution"] == "720P"
+    assert body["parameters"]["duration"] == 8
+
+    # estimate API 与 resume_poll 正常识别 happywan-prime
+    model_registry.register(model)
+    est = await estimate_model_points(
+        "happywan-prime",
+        resolution="1080p",
+        duration=10,
+        num_video_refs=1,
+        input_video_duration=5.0,
+    )
+    assert est["is_dynamic"] is True
+    assert est["point_cost"] == 2340
+    assert est["point_range"] == {"min": 90, "max": 12960}
+    assert resume_mod.can_resume(model="happywan-prime", channel="dashscope", vendor_task_id="t-prime-1") is True

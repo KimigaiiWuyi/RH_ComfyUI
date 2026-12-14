@@ -1875,7 +1875,7 @@ class HappyWanDef(HappyWanVideoModel):
             display_name="HappyWan",
             task_type=TaskType("video"),
             backend="happywan",
-            # 静态兜底: 1080p × 5s = 600 积分
+            # 静态兜底: 北京 1080p × 5s = 600 积分
             point_cost=600,
             description="最长 45 秒,全能参考/视频编辑/视频续写",
             knowledge_content=(
@@ -1898,7 +1898,7 @@ class HappyWanDef(HappyWanVideoModel):
                 "\n"
                 "约束:首帧/尾帧/首尾帧与参考音视频互斥;单段与总计参考视频/音频均须 ≤45 秒。"
                 "\n"
-                "计费:按输出分辨率 × (输入视频时长 + 输出视频时长) 计费:"
+                "计费:统一按华北2北京费率 × (输入视频时长 + 输出视频时长):"
                 "480p 30积分/s, 720p 60积分/s, 1080p 120积分/s;开关声音同价;成功后按上游实际时长结算。"
                 "\n"
                 "官方直连须配置业务空间专属域名 DashScope_Workspace_BaseURL"
@@ -2058,6 +2058,7 @@ class HappyWanDef(HappyWanVideoModel):
             video_refs=request.video_refs,
             input_video_duration=input_video_duration_from_params(params),
             task_mode=task_mode,
+            model=self.name,
         )
 
     def settle_cost(self, request: GenerationRequest, usage: dict[str, Any]) -> Optional[int]:
@@ -2072,18 +2073,66 @@ class HappyWanDef(HappyWanVideoModel):
             fallback_res,
             video_refs=request.video_refs,
             input_video_duration=input_video_duration_from_params(params),
+            model=self.name,
         )
 
     def point_range(self) -> tuple[int, int]:
-        """最小(北京/全球 480p × 2s = 60) ~ 最大(新加坡 1080p × 90s = 13490)。"""
+        """最小(北京 480p × 2s = 60) ~ 最大(北京 1080p × 90s = 10800)。"""
         return (
-            estimate_happywan_points("480p", 2, base_url="https://ws.cn-beijing.maas.aliyuncs.com/api/v1"),
-            estimate_happywan_points(
-                "1080p",
-                45,
-                input_video_duration=45.0,
-                base_url="https://ws.ap-southeast-1.maas.aliyuncs.com/api/v1",
+            estimate_happywan_points("480p", 2),
+            estimate_happywan_points("1080p", 45, input_video_duration=45.0),
+        )
+
+
+class HappyWanPrimeDef(HappyWanDef):
+    """HappyWan Prime — 阿里云百炼 HappyWan 优速版(请求协议与 HappyWan 一致,速度更快)。"""
+
+    @staticmethod
+    def node_def() -> NodeDef:
+        base = HappyWanDef.node_def()
+        inputs = dict(base.inputs)
+        inputs["resolution"] = PortSpec(
+            type=PortType.ENUM,
+            default="1080p",
+            values=["480p", "720p", "1080p"],
+            title="分辨率",
+            description="输出分辨率:480p(入0.27/出0.45元/s) / 720p(0.54/0.9元/s) / 1080p(1.08/1.8元/s)",
+        )
+        return NodeDef(
+            name="happywan-prime",
+            display_name="HappyWan Prime",
+            task_type=base.task_type,
+            backend=base.backend,
+            # 静态兜底: 北京 1080p × 5s = 900 积分
+            point_cost=900,
+            description="优速版 HappyWan,最长 45 秒,全能参考/视频编辑/视频续写",
+            knowledge_content=(
+                "阿里云百炼 HappyWan 优速版(Model ID: happywan-prime),生成速度更快,能力与参数面与 HappyWan 一致。"
+                "\n"
+                "计费:统一按华北2北京分项费率(输入为输出 6 折):"
+                "480p 入27/出45积分/s, 720p 入54/出90积分/s, 1080p 入108/出180积分/s;成功后按上游实际时长结算。"
+                "\n"
+                "须配置业务空间专属域名 DashScope_Workspace_BaseURL,并在 DashScope_Enabled_Models 勾选 happywan-prime。"
+                "\n"
             ),
+            requirements=list(base.requirements),
+            backend_model="happywan-prime",
+            backend_models={"dashscope": "happywan-prime"},
+            mode=base.mode,
+            inputs=inputs,
+            outputs=dict(base.outputs),
+            capabilities=CapabilityManifest(
+                supported_tasks=["video"],
+                mode="async_poll",
+                priority=89,
+            ),
+        )
+
+    def point_range(self) -> tuple[int, int]:
+        """最小(北京 480p × 2s = 90) ~ 最大(北京 1080p × (45s 输入 + 45s 输出) = 12960)。"""
+        return (
+            estimate_happywan_points("480p", 2, model="happywan-prime"),
+            estimate_happywan_points("1080p", 45, input_video_duration=45.0, model="happywan-prime"),
         )
 
 
@@ -2097,6 +2146,7 @@ ALL_MODELS = [
     Seedance2FastDef,
     HappyHorse11Def,
     HappyWanDef,
+    HappyWanPrimeDef,
     Wan30Def,
     MiniMaxH3Def,
     Wan22VideogenDef,

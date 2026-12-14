@@ -72,6 +72,8 @@ class HappyWanChannel(DashScopeVideoChannel):
         credentials_resolver: ConfigResolver | None = None,
         name: str | None = None,
         dry_run_resolver: DryRunResolver | None = None,
+        dashscope_model: str | None = None,
+        display_name: str | None = None,
     ) -> None:
         super().__init__(
             provider_cls,
@@ -80,6 +82,10 @@ class HappyWanChannel(DashScopeVideoChannel):
             name=name,
             dry_run_resolver=dry_run_resolver,
         )
+        if dashscope_model:
+            self.dashscope_model = dashscope_model
+        if display_name:
+            self.display_name = display_name
 
     @staticmethod
     def _default_credentials() -> ProviderCredentials:
@@ -115,6 +121,8 @@ class HappyWanChannel(DashScopeVideoChannel):
     def _resolve_model_id(self, spec: VideoGenSpec, vendor_model: str | None) -> str:
         _ = spec
         raw = (vendor_model or "").strip()
+        if not raw:
+            return self.dashscope_model or VENDOR_MODEL
         if raw.lower() in _LOGICAL_ALIASES:
             return VENDOR_MODEL
         return raw
@@ -137,16 +145,24 @@ class HappyWanChannel(DashScopeVideoChannel):
         return resolve_happywan_mime_type(final, requested_format=spec.output_format)
 
 
-_BUILTIN_CHANNELS: dict[str, HappyWanChannel] | None = None
+_BUILTIN_CHANNELS: dict[str, dict[str, HappyWanChannel]] = {}
 
 
-def builtin_happywan_channels() -> dict[str, HappyWanChannel]:
-    global _BUILTIN_CHANNELS
-    if _BUILTIN_CHANNELS is None:
-        _BUILTIN_CHANNELS = {
-            "dashscope": HappyWanChannel(weight=1),
+def builtin_happywan_channels(
+    dashscope_model: str = DASHSCOPE_MODEL_HAPPYWAN,
+    *,
+    display_name: str = "HappyWan",
+) -> dict[str, HappyWanChannel]:
+    key = dashscope_model or DASHSCOPE_MODEL_HAPPYWAN
+    if key not in _BUILTIN_CHANNELS:
+        _BUILTIN_CHANNELS[key] = {
+            "dashscope": HappyWanChannel(
+                weight=1,
+                dashscope_model=key,
+                display_name=display_name,
+            ),
         }
-    return _BUILTIN_CHANNELS
+    return _BUILTIN_CHANNELS[key]
 
 
 __all__ = [

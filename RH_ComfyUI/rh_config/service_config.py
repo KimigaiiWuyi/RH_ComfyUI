@@ -601,8 +601,8 @@ SERVICE_CONFIG_DEFAULT: Dict[str, GSC] = {
         "启用的 DashScope 模型",
         "勾选要走官方 DashScope 通道的模型;可自由添加内部模型名。"
         "留空则官方通道全关。happyhorse1.1 / wan3.0 / happywan 若已挂外部插件通道,模型本身仍可用。"
-        "可选:happyhorse1.1 / wan3.0 / happywan / qwen-audio-3.0-tts-flash / qwen-audio-3.0-tts-plus /"
-        " qwen-audio-3.1-tts-flash / qwen-image-3.0-pro / qwen-image-3.0 /"
+        "可选:happyhorse1.1 / wan3.0 / happywan / happywan-prime / qwen-audio-3.0-tts-flash /"
+        " qwen-audio-3.0-tts-plus / qwen-audio-3.1-tts-flash / qwen-image-3.0-pro / qwen-image-3.0 /"
         " qwen-image-2.1-pro / qwen-image-2.1-turbo / qwen-image-2.0-pro / qwen-image-2.0。"
         "后加的新模型名称,已保存的旧列表不会自动勾上,需要手动加上。",
         list(_DASHSCOPE_MODEL_NAMES),

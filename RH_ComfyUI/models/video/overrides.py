@@ -1451,7 +1451,7 @@ class HappyWanVideoModel(VideoPipelineModel):
                 "将视频1中的背景替换为雪山日落,保持主体动作一致",
             ],
             languages=["zh", "en"],
-            speed_hint="slow",
+            speed_hint="medium" if node.name == "happywan-prime" else "slow",
         )
 
     def shape_of(self, request: GenerationRequest) -> VideoTaskShape:
@@ -1547,17 +1547,22 @@ class HappyWanVideoModel(VideoPipelineModel):
         from ...utils.backends.fal.channel import fal_binding
 
         node = self.node
-        builtins = builtin_happywan_channels()
+        vendor_model = node.backend_model or "happywan"
+        builtins = builtin_happywan_channels(
+            dashscope_model=node.name,
+            display_name=node.display_name,
+        )
         external = channel_registry.bindings_for(node.name)
         if node.provider:
             return lock_bindings_to_provider_family(
                 node.provider,
                 builtins,
                 external,
-                builtin_vendor_model="happywan",
+                builtin_vendor_model=vendor_model,
             )
-        bindings: list[ChannelBinding] = [ChannelBinding(ch, vendor_model="happywan") for ch in builtins.values()]
-        bindings.append(fal_binding("happywan"))
+        bindings: list[ChannelBinding] = [ChannelBinding(ch, vendor_model=vendor_model) for ch in builtins.values()]
+        if node.name == "happywan":
+            bindings.append(fal_binding("happywan"))
         bindings.extend(external)
         return bindings
 
