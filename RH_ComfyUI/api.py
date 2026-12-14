@@ -453,6 +453,7 @@ async def _build_request(*, task_type: str, prompt: str, kwargs: dict[str, Any])
         "audio_refs",
         "ordered_content",
         "reference_audio",
+        "source_audio",
         "reference_audios",
         "audio_payload",
         "width",
@@ -572,6 +573,10 @@ async def _build_request(*, task_type: str, prompt: str, kwargs: dict[str, Any])
     # reference_audio: bytes / dict → bytes
     if "reference_audio" in req_kwargs and isinstance(req_kwargs["reference_audio"], dict):
         req_kwargs["reference_audio"] = await _decode_media_bytes(req_kwargs["reference_audio"])
+
+    # source_audio: 翻唱原曲音频;bytes / dict → bytes(同 reference_audio)
+    if "source_audio" in req_kwargs and isinstance(req_kwargs["source_audio"], dict):
+        req_kwargs["source_audio"] = await _decode_media_bytes(req_kwargs["source_audio"])
 
     # reference_audios: Fish 多角色，每条 dict / bytes → bytes，顺序即 speaker 下标
     raw_speakers = req_kwargs.get("reference_audios")

@@ -66,6 +66,7 @@ _RH_APP_NAMES = [
     "rh_image_outpaint",
     "IndexTTS2.5",
     "moss-image",
+    "rh_voice_cover",
 ]
 _GEMINI_MODEL_NAMES = list(GEMINI_MODEL_OPTIONS)
 _MINIMAX_MODEL_NAMES = ["minimax_t2a_speech", "minimax_image01", "minimax_h3", "minimax_h3_image"]
@@ -135,7 +136,7 @@ SERVICE_CONFIG_DEFAULT: Dict[str, GSC] = {
         "从列表勾选要启用的 RH AI 应用;可自由添加内部模型名或 webappId。"
         "默认全部启用。留空则全部不启用。改完即时生效,无需重启。"
         "可选:anima / rh_camera_angle / rh_image_matting / "
-        "rh_image_upscale / rh_image_outpaint / IndexTTS2.5 / moss-image。"
+        "rh_image_upscale / rh_image_outpaint / IndexTTS2.5 / moss-image / rh_voice_cover。"
         "moss-image 与 ComfyUI 工作流是同一模型的两个供应商。"
         "已保存的旧列表不会自动勾上 moss-image,需要手动加上。",
         list(_RH_APP_NAMES),

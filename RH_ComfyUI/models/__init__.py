@@ -13,6 +13,7 @@ from __future__ import annotations
 from gsuid_core.logger import logger
 
 from .asr import FishAsrModel
+from .cover import RhVoiceCoverDef
 from .video import Wan22VideoModel, SeedanceVideoModel, HappyHorseVideoModel
 from .speech import IndexTTS2Model, IndexTTS25Model
 
@@ -20,6 +21,7 @@ from .speech import IndexTTS2Model, IndexTTS25Model
 def discover_builtin_models() -> int:
     """装载全部内置模型进 model_registry;返回注册数量"""
     from .asr.defs import ALL_MODELS as ASR_MODELS
+    from .cover.defs import ALL_MODELS as COVER_MODELS
     from .image.defs import ALL_MODELS as IMAGE_MODELS
     from .music.defs import ALL_MODELS as MUSIC_MODELS
     from .video.defs import ALL_MODELS as VIDEO_MODELS
@@ -28,7 +30,7 @@ def discover_builtin_models() -> int:
 
     # NodeDef 目录(pipeline_registry)现由 model_registry 派生,无需再单独注册
     count = 0
-    for cls in (*IMAGE_MODELS, *MUSIC_MODELS, *SPEECH_MODELS, *VIDEO_MODELS, *ASR_MODELS):
+    for cls in (*IMAGE_MODELS, *MUSIC_MODELS, *COVER_MODELS, *SPEECH_MODELS, *VIDEO_MODELS, *ASR_MODELS):
         model_registry.register(cls())
         count += 1
 
@@ -46,5 +48,6 @@ __all__ = [
     "HappyHorseVideoModel",
     "IndexTTS2Model",
     "IndexTTS25Model",
+    "RhVoiceCoverDef",
     "FishAsrModel",
 ]

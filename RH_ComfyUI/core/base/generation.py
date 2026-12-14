@@ -228,6 +228,7 @@ class AIGCGenerationBase(ABC):
             TaskType.IMAGE: ("image", PortType.OUTPUT_IMAGE),
             TaskType.VIDEO: ("video", PortType.OUTPUT_VIDEO),
             TaskType.MUSIC: ("audio", PortType.OUTPUT_AUDIO),
+            TaskType.COVER: ("audio", PortType.OUTPUT_AUDIO),
             TaskType.SPEECH: ("audio", PortType.OUTPUT_AUDIO),
             TaskType.ASR: ("text", PortType.OUTPUT_TEXT),
         }

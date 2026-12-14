@@ -36,7 +36,7 @@ class AceStep15Def(MusicPipelineModel):
                 "\n"
                 "适用场景：背景音乐生成，创意音乐制作，配乐需求。"
                 "\n"
-                "不适用场景：语音合成（建议用 IndexTTS2）。"
+                "不适用场景：语音合成（建议用 IndexTTS2）、AI 翻唱/音色翻唱（请使用翻唱分类模型 rh_voice_cover）。"
                 "\n"
             ),
             requirements=["comfyui_url"],

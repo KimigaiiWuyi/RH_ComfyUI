@@ -13,6 +13,7 @@ from __future__ import annotations
 from typing import Any, Optional
 
 from ..core.base.asr import AsrGenerationBase
+from ..core.base.cover import CoverGenerationBase
 from ..core.base.image import ImageGenerationBase
 from ..core.base.music import MusicGenerationBase
 from ..core.base.video import VideoTaskShape, VideoGenerationBase
@@ -293,6 +294,16 @@ class MusicPipelineModel(_PipelineBackedMixin, MusicGenerationBase):
         self.supports_lyrics = "negative_prompt" in node.inputs
 
 
+class CoverPipelineModel(_PipelineBackedMixin, CoverGenerationBase):
+    """翻唱模态桥接:原曲(source_audio)+ 角色干声(reference_audio)两路音频输入。"""
+
+    def __init__(self, node: NodeDef) -> None:
+        self._init_from_node(node)
+
+    def input_schema(self) -> dict[str, PortSpec]:
+        return dict(self.node.inputs) if self.node.inputs else self.base_cover_schema()
+
+
 class SpeechPipelineModel(_PipelineBackedMixin, DigitalHumanSpeechBase):
     """语音模态桥接:reference_audio 是否为一等端口由 YAML 声明决定"""
 
@@ -329,6 +340,7 @@ _MODALITY_CLASS: dict[TaskType, type] = {
     TaskType.IMAGE: ImagePipelineModel,
     TaskType.VIDEO: VideoPipelineModel,
     TaskType.MUSIC: MusicPipelineModel,
+    TaskType.COVER: CoverPipelineModel,
     TaskType.SPEECH: SpeechPipelineModel,
     TaskType.ASR: AsrPipelineModel,
 }
@@ -350,6 +362,7 @@ __all__ = [
     "ImagePipelineModel",
     "VideoPipelineModel",
     "MusicPipelineModel",
+    "CoverPipelineModel",
     "SpeechPipelineModel",
     "AsrPipelineModel",
     "build_bridge_model",

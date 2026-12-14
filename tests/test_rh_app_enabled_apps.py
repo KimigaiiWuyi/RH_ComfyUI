@@ -36,6 +36,7 @@ def test_enabled_list_default_all_and_webapp_alias(monkeypatch):
     assert is_rh_app_enabled(RH_APP_CAMERA_ANGLE) is True
     assert is_rh_app_enabled("rh_image_outpaint") is True
     assert is_rh_app_enabled("IndexTTS2.5") is True
+    assert is_rh_app_enabled("rh_voice_cover") is True
 
     monkeypatch.setattr(rcfg, "_cfg", lambda key: [] if key == "RH_App_Enabled_Apps" else None)
     assert is_rh_app_enabled("anima") is False
@@ -49,6 +50,13 @@ def test_enabled_list_default_all_and_webapp_alias(monkeypatch):
     assert is_rh_app_enabled("rh_image_upscale") is True
     assert is_rh_app_enabled("anima") is False
     assert is_rh_app_enabled("", "2084945150656212993") is False
+
+    monkeypatch.setattr(
+        rcfg,
+        "_cfg",
+        lambda key: ["2132385327657603074"] if key == "RH_App_Enabled_Apps" else None,
+    )
+    assert is_rh_app_enabled("rh_voice_cover", "2132385327657603074") is True
 
     monkeypatch.setattr(
         rcfg,

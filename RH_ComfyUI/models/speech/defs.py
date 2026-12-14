@@ -69,7 +69,8 @@ class IndexTTS2Def(IndexTTS2Model):
                 "\n"
                 "适用场景：文本转语音，有声内容制作，辅助阅读。"
                 "\n"
-                "不适用场景：音乐生成（建议用 ace_step1.5）。"
+                "不适用场景：音乐生成（建议用 ace_step1.5）、"
+                "AI 翻唱/音色翻唱/音乐唱歌（请使用翻唱分类模型 rh_voice_cover）。"
                 "\n"
             ),
             requirements=["comfyui_url"],
@@ -143,7 +144,8 @@ class IndexTTS25Def(IndexTTS25Model):
                 "\n"
                 "适用场景：文本转语音，有声内容制作，配音，辅助阅读。"
                 "\n"
-                "不适用场景：音乐生成（建议用 ace_step1.5）。"
+                "不适用场景：音乐生成（建议用 ace_step1.5）、"
+                "AI 翻唱/音色翻唱/音乐唱歌（请使用翻唱分类模型 rh_voice_cover）。"
                 "\n"
                 "凭证：复用 RH_apikey（RunningHub 通用 key）。"
                 "\n"
@@ -247,7 +249,9 @@ class MimoTtsDef(SpeechPipelineModel):
                 "\n"
                 "支持方言：东北话/四川话/河南话/粤语"
                 "\n"
-                "适用场景：配音、有声内容制作、角色扮演、唱歌、语音播报。"
+                "适用场景：配音、有声内容制作、角色扮演、语音播报。"
+                "\n"
+                "不适用场景：AI 翻唱/替换原曲人声音色（请使用翻唱分类模型 rh_voice_cover）。"
                 "\n"
             ),
             requirements=["mimo_apikey"],

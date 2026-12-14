@@ -89,14 +89,17 @@ def schema_supports_request(request: GenerationRequest, schema: dict[str, PortSp
     if request.video_refs and "video_refs" not in schema:
         return False
 
-    # ASR / 音频引用:schema 里有 audio_payload / audio_refs / reference_audio 任一即可
-    # ASR 必备音频输入;请求带音频但 schema 一个端口都没有 → 不支持
-    audio_keys = ("audio_payload", "audio_refs", "reference_audio")
-    has_audio_input = bool(request.audio_payload) or bool(request.audio_refs)
+    # ASR / 翻唱 / 音频引用:schema 里有音频输入端口任一即可
+    audio_keys = ("audio_payload", "audio_refs", "reference_audio", "source_audio")
+    has_audio_input = bool(request.audio_payload) or bool(request.audio_refs) or bool(request.source_audio)
     if has_audio_input and not any(k in schema for k in audio_keys):
         return False
     # 反向:schema 声明必须 audio_payload 且请求完全没音频 → 不支持
     if not has_audio_input and schema.get("audio_payload") is not None:
+        return False
+    # 翻唱等必传 source_audio 的节点:请求完全没音频 → 不支持
+    src_port = schema["source_audio"] if "source_audio" in schema else None
+    if not has_audio_input and src_port is not None and src_port.required:
         return False
 
     return True

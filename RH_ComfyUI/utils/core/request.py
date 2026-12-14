@@ -67,6 +67,7 @@ class TaskType(str, Enum):
     IMAGE = "image"
     VIDEO = "video"
     MUSIC = "music"
+    COVER = "cover"
     SPEECH = "speech"
     ASR = "asr"
 
@@ -85,6 +86,7 @@ TASK_OUTPUT_MAP: dict[TaskType, OutputType] = {
     TaskType.IMAGE: OutputType.IMAGE,
     TaskType.VIDEO: OutputType.VIDEO,
     TaskType.MUSIC: OutputType.AUDIO,
+    TaskType.COVER: OutputType.AUDIO,
     TaskType.SPEECH: OutputType.AUDIO,
     TaskType.ASR: OutputType.TEXT,
 }
@@ -94,6 +96,7 @@ TASK_MIME_MAP: dict[TaskType, str] = {
     TaskType.IMAGE: "image/png",
     TaskType.VIDEO: "video/mp4",
     TaskType.MUSIC: "audio/mpeg",
+    TaskType.COVER: "audio/mpeg",
     TaskType.SPEECH: "audio/mpeg",
     TaskType.ASR: "text/plain",
 }
@@ -103,6 +106,7 @@ TASK_DISPLAY_NAME: dict[TaskType, str] = {
     TaskType.IMAGE: "图片生成",
     TaskType.VIDEO: "视频生成",
     TaskType.MUSIC: "音乐生成",
+    TaskType.COVER: "翻唱",
     TaskType.SPEECH: "语音生成",
     TaskType.ASR: "语音识别",
 }
@@ -174,8 +178,11 @@ class GenerationRequest:
     #    当该字段非空时,Adapter 应优先使用它而不是 prompt/images/video_refs/audio_refs
     ordered_content: list[ContentItem] = field(default_factory=list)
 
-    # ── 音频输入(语音克隆参考音色,向后兼容字段) ──
+    # ── 音频输入(语音克隆/翻唱参考音色,向后兼容字段) ──
     reference_audio: Optional[bytes] = None
+
+    # ── 翻唱输入:需要模仿的原曲音频(与 reference_audio 角色干声配对) ──
+    source_audio: Optional[bytes] = None
 
     # Fish 多角色:下标对应正文 <|speaker:N|>。至少两条时 mapper 整组克隆。
     reference_audios: list[bytes] = field(default_factory=list)

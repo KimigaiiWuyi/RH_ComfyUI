@@ -24,6 +24,8 @@ def _guess_audio_upload_name(data: bytes) -> str:
         return "input.wav"
     if data[:4] == b"OggS":
         return "input.ogg"
+    if data[:4] == b"fLaC":
+        return "input.flac"
     if data[:4] == b"ftyp" or data[4:8] == b"ftyp":
         return "input.m4a"
     return "input.mp3"
@@ -60,8 +62,8 @@ class RHAppAdapter(Adapter):
 
     def capabilities(self) -> CapabilityManifest:
         return CapabilityManifest(
-            supported_tasks=["image", "speech"],
-            supported_params=["prompt", "width", "height", "images", "reference_audio", "mood"],
+            supported_tasks=["image", "speech", "cover"],
+            supported_params=["prompt", "width", "height", "images", "source_audio", "reference_audio", "mood"],
             output_mime=["image/png", "image/jpeg", "audio/mpeg", "audio/wav"],
             mode="async_poll",
             priority=55,
@@ -236,6 +238,8 @@ class RHAppAdapter(Adapter):
             value = request.images
         elif root == "reference_audio":
             value = request.reference_audio
+        elif root == "source_audio":
+            value = request.source_audio
         elif root == "width":
             value = request.width
         elif root == "height":
@@ -324,6 +328,9 @@ class RHAppAdapter(Adapter):
             "mp4": "video/mp4",
             "mp3": "audio/mpeg",
             "wav": "audio/wav",
+            "flac": "audio/flac",
+            "ogg": "audio/ogg",
+            "m4a": "audio/mp4",
             "txt": "text/plain",
         }
         mime_type = ext_mime_map.get(

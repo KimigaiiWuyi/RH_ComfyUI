@@ -983,10 +983,18 @@ async def _resume_rh_app(
         "mp4": "video/mp4",
         "mp3": "audio/mpeg",
         "wav": "audio/wav",
+        "flac": "audio/flac",
+        "ogg": "audio/ogg",
+        "m4a": "audio/mp4",
         "txt": "text/plain",
     }
     mime = ext_mime.get(output_type_str, "image/png")
-    kind = "video" if output_type_str == "mp4" else "image"
+    if output_type_str == "mp4":
+        kind = "video"
+    elif output_type_str in ("mp3", "wav", "flac", "ogg", "m4a"):
+        kind = "audio"
+    else:
+        kind = "image"
     from ..telemetry.wire_capture import get_vendor_raw, attach_file_url
 
     vendor = get_vendor_raw()

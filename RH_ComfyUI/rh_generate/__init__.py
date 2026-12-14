@@ -390,8 +390,9 @@ async def generate_video(bot: Bot, ev: Event) -> None:
 @sv_gen.on_command(
     ("生音乐", "生成音乐"),
     block=True,
-    to_ai="""根据描述生成音乐。
-    当用户想要生成背景音乐、创作音乐、制作配乐时调用。
+    to_ai="""根据文字描述生成原创音乐。
+    当用户想要生成背景音乐、创作原创音乐、制作配乐时调用。
+    注意：如果用户要求 AI 翻唱、替换原曲人声音色、让角色唱某首歌，请调用 generate_cover，不要调用本工具。
 
     Args:
         text: 音乐描述 + 可选模型名。
@@ -420,6 +421,46 @@ async def generate_music(bot: Bot, ev: Event) -> None:
     await bot.send(MessageSegment.record(result.data))
 
 
+# ── AI 翻唱命令 ──
+# AI Agent 侧走 rh_agent.cover_tools.generate_cover（显式双音频入参 song_audio_id + voice_audio_id），
+# 此命令专供聊天窗口直接触发，不挂 to_ai 避免与 generate_cover 重名冲突。
+
+
+@sv_gen.on_command(("翻唱", "AI翻唱", "音乐翻唱"), block=True)
+async def cmd_cover_song(bot: Bot, ev: Event) -> None:
+    raw_text = ev.text.strip()
+    model_name: Optional[str] = None
+    if raw_text:
+        model_name, _rest = parse_model_from_prompt(raw_text, TaskType.COVER)
+
+    audio_id_list = ev.audio_id_list or ([ev.audio_id] if ev.audio_id else [])
+    if len(audio_id_list) < 2:
+        await bot.send(
+            "翻唱需要提供 2 条音频：\n1. 第 1 条：需要模仿翻唱的原曲音频\n2. 第 2 条：用于参考音色的角色干声"
+        )
+        return
+
+    from gsuid_core.utils.resource_manager import RM
+
+    source_audio = await RM.get(audio_id_list[0])
+    reference_audio = await RM.get(audio_id_list[1])
+
+    request = GenerationRequest(
+        task_type=TaskType.COVER,
+        prompt="",
+        source_audio=source_audio,
+        reference_audio=reference_audio,
+        model=model_name,
+    )
+
+    result = await _do_generate(request, ev, bot)
+    if result is None:
+        return
+
+    await bot.send("✅ AI 翻唱完成！")
+    await bot.send(MessageSegment.record(result.data))
+
+
 # ── 生语音命令 ──
 
 
@@ -427,7 +468,9 @@ async def generate_music(bot: Bot, ev: Event) -> None:
     ("生语音", "生成语音"),
     block=True,
     to_ai="""将文字转换为自然语音，支持上传参考音频进行语音克隆，支持情绪控制。
-    当用户想要文字转语音、制作有声内容、用特定音色朗读时调用。
+    当用户想要文字转语音、制作有声内容、用特定音色朗读/配音时调用。
+    **禁止用于 AI 翻唱、歌曲翻唱、音乐唱歌或替换原曲人声音色**：这类需求必须调用 `generate_cover`，
+    严禁调用本工具或 IndexTTS2 / IndexTTS2.5 / Fish / MiniMax / MiMo 等语音模型替代翻唱！
     **传入 text 的每一个字都会被原样念出**，包括字母叠字口癖（如 zzz/zz）
     ——语音模型会把它们读成英文字母，不要写进朗读稿。
     如果用户附带了音频文件，则使用该音频的音色进行语音克隆生成。
@@ -442,9 +485,9 @@ async def generate_music(bot: Bot, ev: Event) -> None:
 
     可用模型（text 中的模型名前缀）：
     - IndexTTS2 本地模型（默认）：不加前缀，或前缀 "indextts"
-    - IndexTTS2.5 云端模型：前缀 "indextts2.5"（RunningHub AI 应用，支持音色克隆与情绪）
+    - IndexTTS2.5 云端模型：前缀 "indextts2.5"（RunningHub AI 应用，仅用于文字朗读/配音，不可用于 AI 翻唱）
     - MiniMax T2A 云端模型：前缀 "minimax"
-    - 小米 MiMo TTS 云端模型：前缀 "mimo"（支持音色复刻、风格控制、方言、唱歌）
+    - 小米 MiMo TTS 云端模型：前缀 "mimo"（支持音色复刻、风格控制、方言；歌曲翻唱仍必须调用 generate_cover）
     - Fish Audio 档位：前缀 "s2.1-pro"（成片首选）/ "s2.1-pro-free"（免费试听）/
       "s2-pro"（上一代）/ "drama-3-preview"（对白预览）。口播、多角色对白优先用 Fish。
 
@@ -544,7 +587,9 @@ async def list_models(bot: Bot, ev: Event) -> None:
             TaskType.IMAGE: "🖼️ 图片生成",
             TaskType.VIDEO: "🎬 视频生成",
             TaskType.MUSIC: "🎵 音乐生成",
+            TaskType.COVER: "🎤 翻唱",
             TaskType.SPEECH: "🗣️ 语音生成",
+            TaskType.ASR: "📝 语音识别",
         }
         lines.append(f"\n{type_names.get(task_type, task_type.value)}：")
 

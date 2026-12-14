@@ -131,6 +131,17 @@ def _extract_music_params(request: "GenerationRequest") -> dict[str, Any]:
     }
 
 
+def _extract_cover_params(request: "GenerationRequest") -> dict[str, Any]:
+    return {
+        "duration_seconds": None,
+        "width": None,
+        "height": None,
+        "ratio": "",
+        "resolution": "",
+        "seed": None,
+    }
+
+
 def _extract_speech_params(request: "GenerationRequest") -> dict[str, Any]:
     return {
         "duration_seconds": None,
@@ -147,6 +158,7 @@ _EXTRACTORS: dict[TaskType, Any] = {
     TaskType.VIDEO: _extract_video_params,
     TaskType.IMAGE: _extract_image_params,
     TaskType.MUSIC: _extract_music_params,
+    TaskType.COVER: _extract_cover_params,
     TaskType.SPEECH: _extract_speech_params,
 }
 
