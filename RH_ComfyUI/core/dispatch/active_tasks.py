@@ -1,14 +1,15 @@
-"""进行中生成任务注册表 — 本地取消 + 可选上游 cancel + vendor_task_id 落库
+"""进行中生成任务注册表 — 发单前本地取消 + vendor_task_id 落库
 
 设计:
 - ``dispatch()`` 进入执行时把当前 asyncio.Task 登记进来(按 record_id / trace_id 索引);
-- 异步后端创建成功后 ``bind_vendor_task`` 写入 vendor_task_id(供 resume_poll);
-  若上游支持 cancel,再附 ``cancel_remote``;
-- ``cancel_generation``:有 remote 则先 await(带超时),再 ``task.cancel()``,
-  dispatch 走 CancelledError → 退款路径。
+- 拿到并发槽、真正向上游发请求前调用 ``mark_vendor_dispatched`` 锁定不可取消态;
+- 异步后端创建成功后 ``bind_vendor_task`` 写入 vendor_task_id(供 resume_poll),
+  同时确保锁定 ``vendor_dispatched=True``;
+- ``cancel_generation`` 仅允许在请求尚未发往上游前(``vendor_dispatched=False`` 且无
+  ``vendor_task_id``)取消本进程 asyncio.Task,dispatch 走 CancelledError → 退款路径。
+  请求一旦发往上游即拒绝取消,保护已扣上游费用与正在执行的任务。
 
-进程内有效;多 worker 需粘性路由到执行 worker,或宿主凭 vendor_task_id 直连上游 cancel。
-resume_poll 由宿主传入 vendor_task_id,不依赖 extra_params 落库。
+进程内有效;resume_poll 由宿主传入 vendor_task_id,不依赖 extra_params 落库。
 """
 
 from __future__ import annotations
@@ -41,8 +42,10 @@ class ActiveGeneration:
     channel_name: str = ""
     cancel_remote: CancelRemote | None = None
     remote_cancel_attempted: bool = False
-    # rh_app 等:可 resume 不可 cancel
+    # 仅允许发往上游前取消;进入 execute_on_channel 或 bind vendor_task_id 后锁定为 True
     allow_cancel: bool = True
+    vendor_dispatched: bool = False
+    cancel_claimed: bool = False
     # wire 镜像:ContextVar 丢失时(子任务) record_task 仍可读最终载荷
     wire_prompt: str | None = None
     wire_request: Any | None = None
@@ -81,6 +84,7 @@ class ActiveTaskRegistry:
         user_id: str = "",
         task: asyncio.Task[Any] | None = None,
         allow_cancel: bool = True,
+        vendor_dispatched: bool = False,
     ) -> ActiveGeneration:
         """登记一次进行中的生成。"""
         ag = ActiveGeneration(
@@ -90,6 +94,7 @@ class ActiveTaskRegistry:
             user_id=user_id or "",
             task=task or asyncio.current_task(),
             allow_cancel=allow_cancel,
+            vendor_dispatched=vendor_dispatched,
             _token=self._next_token(),
         )
         async with self._lock:
@@ -135,6 +140,16 @@ class ActiveTaskRegistry:
             return None
         return self._local.get(id(t))
 
+    async def mark_vendor_dispatched(self, *, ag: ActiveGeneration | None = None) -> None:
+        """真正向上游发请求前原子锁死取消边界;若已先被取消则立刻中止。"""
+        async with self._lock:
+            target = ag or self.current()
+            if target is None:
+                return
+            if target.cancel_claimed:
+                raise asyncio.CancelledError("任务在发往上游前已取消")
+            target.vendor_dispatched = True
+
     async def bind_vendor_task(
         self,
         *,
@@ -143,9 +158,8 @@ class ActiveTaskRegistry:
         cancel_remote: CancelRemote | None = None,
         ag: ActiveGeneration | None = None,
     ) -> None:
-        """写入上游 task_id 并 await 落库;可选挂远程 cancel。
+        """写入上游 task_id 并 await 落库;同时锁定 vendor_dispatched=True。
 
-        ``cancel_remote=None`` 时只持久化 id(如 rh_app 可 resume 但无 cancel API)。
         进行中的消费行同时把 ``channel_name`` 写入 ``backend_provider``。
         """
         target = ag or self.current()
@@ -164,11 +178,13 @@ class ActiveTaskRegistry:
                 )
             logger.debug(f"[ActiveTasks] bind_vendor_task 时无进行中任务,忽略: vendor_task_id={vendor_task_id}")
             return
-        target.vendor_task_id = vendor_task_id
-        if cancel_remote is not None:
-            target.cancel_remote = cancel_remote
-        if channel_name:
-            target.channel_name = channel_name
+        async with self._lock:
+            target.vendor_dispatched = True
+            target.vendor_task_id = vendor_task_id
+            if cancel_remote is not None:
+                target.cancel_remote = cancel_remote
+            if channel_name:
+                target.channel_name = channel_name
         logger.info(
             f"[ActiveTasks] 已绑定 vendor 任务: model={target.model_name}, "
             f"vendor_task_id={vendor_task_id}, channel={target.channel_name}, "
@@ -253,196 +269,106 @@ class ActiveTaskRegistry:
         record_id: int | None = None,
         reason: str = "user_cancel",
     ) -> dict[str, Any]:
-        """取消一次进行中生成。
+        """取消一次尚未发往上游的排队中生成任务。
 
-        Returns:
-            dict: ok / found / cancelled_local / cancelled_remote / model / vendor_task_id / message
+        请求一旦越过 ``mark_vendor_dispatched`` 或已绑定 ``vendor_task_id``，
+        直接拒绝取消且不中断本地轮询，避免上游照常计费却丢失结果。
         """
-        ag: ActiveGeneration | None = None
-        if record_id is not None:
-            ag = self.get_by_record(int(record_id))
-        if ag is None and trace_id:
-            ag = self.get_by_trace(trace_id)
-        if ag is None:
-            return {
-                "ok": False,
-                "found": False,
-                "cancelled_local": False,
-                "cancelled_remote": False,
-                "model": "",
-                "vendor_task_id": "",
-                "message": "未找到进行中的任务(可能已结束或不在本进程)",
-            }
+        async with self._lock:
+            ag: ActiveGeneration | None = None
+            if record_id is not None:
+                ag = self.get_by_record(int(record_id))
+            if ag is None and trace_id:
+                ag = self.get_by_trace(trace_id)
+            if ag is None:
+                return {
+                    "ok": False,
+                    "found": False,
+                    "cancelled_local": False,
+                    "cancelled_remote": False,
+                    "model": "",
+                    "vendor_task_id": "",
+                    "message": "未找到进行中的任务(可能已结束或不在本进程)",
+                }
 
-        if not ag.allow_cancel:
-            return {
-                "ok": False,
-                "found": True,
-                "cancelled_local": False,
-                "cancelled_remote": False,
-                "model": ag.model_name,
-                "vendor_task_id": ag.vendor_task_id or "",
-                "channel": ag.channel_name,
-                "trace_id": ag.trace_id,
-                "record_id": ag.record_id,
-                "message": "该任务不支持取消(如 rh_app 仅可 resume 继续轮询)",
-            }
-
-        # 已结束后禁止 remote DELETE + ok=true,避免与 dispatch commit 竞态双成功
-        t = ag.task
-        if t is not None and t.done():
-            logger.info(
-                f"[ActiveTasks] 取消跳过(任务已结束): model={ag.model_name}, "
-                f"trace_id={ag.trace_id}, record_id={ag.record_id}, "
-                f"vendor_task_id={ag.vendor_task_id or ''}, channel={ag.channel_name}"
-            )
-            return {
-                "ok": False,
-                "found": True,
-                "cancelled_local": False,
-                "cancelled_remote": False,
-                "model": ag.model_name,
-                "vendor_task_id": ag.vendor_task_id or "",
-                "channel": ag.channel_name,
-                "trace_id": ag.trace_id,
-                "record_id": ag.record_id,
-                "message": "任务已结束,无法取消",
-            }
-
-        remote_ok = False
-        remote_err: str | None = None
-        remote_skip: str = ""
-        has_remote = ag.cancel_remote is not None
-        logger.info(
-            f"[ActiveTasks] 开始取消: model={ag.model_name}, "
-            f"trace_id={ag.trace_id}, record_id={ag.record_id}, "
-            f"vendor_task_id={ag.vendor_task_id or ''}, channel={ag.channel_name or ''}, "
-            f"has_remote_cancel={has_remote}, reason={reason}"
-        )
-
-        # remote 前再确认一次未终态(避免对刚完成任务发 DELETE)
-        t = ag.task
-        if t is not None and t.done():
-            logger.info(
-                f"[ActiveTasks] 取消前任务已结束,跳过上游: model={ag.model_name}, "
-                f"vendor_task_id={ag.vendor_task_id or ''}"
-            )
-            return {
-                "ok": False,
-                "found": True,
-                "cancelled_local": False,
-                "cancelled_remote": False,
-                "model": ag.model_name,
-                "vendor_task_id": ag.vendor_task_id or "",
-                "channel": ag.channel_name,
-                "trace_id": ag.trace_id,
-                "record_id": ag.record_id,
-                "message": "任务已结束,无法取消",
-            }
-
-        if ag.cancel_remote is not None and not ag.remote_cancel_attempted:
-            ag.remote_cancel_attempted = True
-            logger.info(
-                f"[ActiveTasks] 请求上游 cancel: model={ag.model_name}, "
-                f"vendor_task_id={ag.vendor_task_id}, channel={ag.channel_name}, "
-                f"timeout={REMOTE_CANCEL_TIMEOUT_S:.0f}s"
-            )
-            try:
-                await asyncio.wait_for(
-                    ag.cancel_remote(),
-                    timeout=REMOTE_CANCEL_TIMEOUT_S,
-                )
-                remote_ok = True
+            t = ag.task
+            if t is not None and t.done():
                 logger.info(
-                    f"[ActiveTasks] 上游取消成功: model={ag.model_name}, "
-                    f"vendor_task_id={ag.vendor_task_id}, channel={ag.channel_name}, "
+                    f"[ActiveTasks] 取消跳过(任务已结束): model={ag.model_name}, "
+                    f"trace_id={ag.trace_id}, record_id={ag.record_id}, "
+                    f"vendor_task_id={ag.vendor_task_id or ''}, channel={ag.channel_name}"
+                )
+                return {
+                    "ok": False,
+                    "found": True,
+                    "cancelled_local": False,
+                    "cancelled_remote": False,
+                    "model": ag.model_name,
+                    "vendor_task_id": ag.vendor_task_id or "",
+                    "channel": ag.channel_name,
+                    "trace_id": ag.trace_id,
+                    "record_id": ag.record_id,
+                    "message": "任务已结束,无法取消",
+                }
+
+            if ag.vendor_dispatched or ag.vendor_task_id:
+                logger.info(
+                    f"[ActiveTasks] 取消拒绝(请求已发往上游): model={ag.model_name}, "
+                    f"trace_id={ag.trace_id}, record_id={ag.record_id}, "
+                    f"vendor_task_id={ag.vendor_task_id or ''}, channel={ag.channel_name or ''}, "
                     f"reason={reason}"
                 )
-            except TimeoutError:
-                remote_err = f"timeout>{REMOTE_CANCEL_TIMEOUT_S:.0f}s"
-                logger.warning(
-                    f"[ActiveTasks] 上游取消超时(继续本地取消): "
-                    f"model={ag.model_name}, vendor_task_id={ag.vendor_task_id}, "
-                    f"channel={ag.channel_name}"
-                )
-            except Exception as exc:  # noqa: BLE001 — 上游失败仍要取消本地
-                remote_err = str(exc)
-                logger.warning(
-                    f"[ActiveTasks] 上游取消失败(继续本地取消): "
-                    f"model={ag.model_name}, vendor_task_id={ag.vendor_task_id}, "
-                    f"channel={ag.channel_name}: {exc}"
-                )
-        elif ag.cancel_remote is None:
-            if ag.vendor_task_id:
-                remote_skip = "已有 vendor_task_id 但通道未挂 cancel_remote(供应商不支持或未实现)"
-            else:
-                remote_skip = "尚未 bind 上游任务(create 未完成或失败),无法 remote cancel"
-            logger.info(
-                f"[ActiveTasks] 跳过上游 cancel: model={ag.model_name}, "
-                f"trace_id={ag.trace_id}, record_id={ag.record_id}, "
-                f"vendor_task_id={ag.vendor_task_id or ''}, channel={ag.channel_name or ''}, "
-                f"reason={remote_skip}"
-            )
-        elif ag.remote_cancel_attempted:
-            remote_skip = "本任务已尝试过 remote cancel"
-            logger.info(
-                f"[ActiveTasks] 跳过重复上游 cancel: model={ag.model_name}, vendor_task_id={ag.vendor_task_id or ''}"
-            )
+                return {
+                    "ok": False,
+                    "found": True,
+                    "cancelled_local": False,
+                    "cancelled_remote": False,
+                    "model": ag.model_name,
+                    "vendor_task_id": ag.vendor_task_id or "",
+                    "channel": ag.channel_name,
+                    "trace_id": ag.trace_id,
+                    "record_id": ag.record_id,
+                    "message": "请求已发送至上游，无法取消(任务将继续完成)",
+                }
 
-        # remote 期间任务可能已完成:再检查一次,避免对已成功任务报 cancel ok
-        local_ok = False
-        t = ag.task
-        if t is not None and t.done():
-            logger.info(
-                f"[ActiveTasks] remote 后任务已结束: model={ag.model_name}, "
-                f"cancelled_remote={remote_ok}, vendor_task_id={ag.vendor_task_id or ''}"
-            )
+            if not ag.allow_cancel:
+                return {
+                    "ok": False,
+                    "found": True,
+                    "cancelled_local": False,
+                    "cancelled_remote": False,
+                    "model": ag.model_name,
+                    "vendor_task_id": ag.vendor_task_id or "",
+                    "channel": ag.channel_name,
+                    "trace_id": ag.trace_id,
+                    "record_id": ag.record_id,
+                    "message": "该任务不支持取消",
+                }
+
+            ag.cancel_claimed = True
+            local_ok = False
+            if t is not None and not t.done():
+                t.cancel()
+                local_ok = True
+                logger.info(
+                    f"[ActiveTasks] 已取消排队中任务(未发往上游): model={ag.model_name}, "
+                    f"trace_id={ag.trace_id}, record_id={ag.record_id}, reason={reason}"
+                )
+
             return {
-                "ok": False,
+                "ok": local_ok,
                 "found": True,
-                "cancelled_local": False,
-                "cancelled_remote": remote_ok,
+                "cancelled_local": local_ok,
+                "cancelled_remote": False,
                 "model": ag.model_name,
-                "vendor_task_id": ag.vendor_task_id or "",
+                "vendor_task_id": "",
                 "channel": ag.channel_name,
                 "trace_id": ag.trace_id,
                 "record_id": ag.record_id,
-                "remote_skip": remote_skip,
-                "message": ("任务在取消过程中已结束" + ("(上游已尝试 cancel)" if remote_ok else "")),
+                "remote_skip": "尚未发往上游",
+                "remote_error": "",
+                "message": "已取消排队中的任务(未向上游发送请求)" if local_ok else "任务已结束或无法取消",
             }
-        if t is not None and not t.done():
-            t.cancel()
-            local_ok = True
-            logger.info(
-                f"[ActiveTasks] 已 cancel asyncio.Task: model={ag.model_name}, "
-                f"trace_id={ag.trace_id}, record_id={ag.record_id}, "
-                f"cancelled_remote={remote_ok}, reason={reason}"
-            )
-
-        msg = "已请求取消"
-        if remote_ok:
-            msg += "(含上游)"
-        elif remote_err:
-            msg += f"(上游失败: {remote_err})"
-        elif remote_skip:
-            msg += f"(无上游: {remote_skip})"
-        if not local_ok and not remote_ok:
-            msg = "任务已结束或无法取消"
-
-        return {
-            "ok": local_ok or remote_ok,
-            "found": True,
-            "cancelled_local": local_ok,
-            "cancelled_remote": remote_ok,
-            "model": ag.model_name,
-            "vendor_task_id": ag.vendor_task_id or "",
-            "channel": ag.channel_name,
-            "trace_id": ag.trace_id,
-            "record_id": ag.record_id,
-            "remote_skip": remote_skip,
-            "remote_error": remote_err or "",
-            "message": msg,
-        }
 
 
 _REGISTRY = ActiveTaskRegistry()

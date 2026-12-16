@@ -17,21 +17,40 @@ from RH_ComfyUI.core.dispatch.active_tasks import (
 )
 
 
-def test_cancel_by_trace_id_cancels_local_task():
+def test_cancel_by_trace_id_cancels_pre_vendor_and_blocks_post_dispatch():
+    """发往上游前可取消排队任务；一旦绑定 vendor_task_id 或 mark_vendor_dispatched 则拒绝取消且不杀任务。"""
+
     async def _run() -> None:
         reg = ActiveTaskRegistry()
 
         async def _worker() -> None:
             await asyncio.sleep(60)
 
-        task = asyncio.create_task(_worker())
+        # 1) 发单前排队中 → 允许取消
+        queued = asyncio.create_task(_worker())
+        await reg.register(
+            model_name="seedance2",
+            trace_id="trace-queued-1",
+            record_id=41,
+            task=queued,
+        )
+        res_queued = await reg.cancel(trace_id="trace-queued-1", reason="test")
+        assert res_queued["ok"] is True
+        assert res_queued["found"] is True
+        assert res_queued["cancelled_local"] is True
+        assert res_queued["cancelled_remote"] is False
+        with pytest.raises(asyncio.CancelledError):
+            await queued
+        assert queued.cancelled() or queued.done()
+
+        # 2) 已发往上游(bind_vendor_cancel) → 拒绝取消，不调 remote，不杀本地任务
+        dispatched = asyncio.create_task(_worker())
         await reg.register(
             model_name="seedance2",
             trace_id="trace-cancel-1",
             record_id=42,
-            task=task,
+            task=dispatched,
         )
-
         remote = AsyncMock()
         await reg.bind_vendor_cancel(
             vendor_task_id="cgt-123",
@@ -39,17 +58,32 @@ def test_cancel_by_trace_id_cancels_local_task():
             channel_name="ark",
             ag=reg.get_by_trace("trace-cancel-1"),
         )
-
-        result = await reg.cancel(trace_id="trace-cancel-1", reason="test")
-        assert result["found"] is True
-        assert result["cancelled_local"] is True
-        assert result["cancelled_remote"] is True
-        assert result["vendor_task_id"] == "cgt-123"
-        remote.assert_awaited_once()
-
+        res_dispatched = await reg.cancel(trace_id="trace-cancel-1", reason="test")
+        assert res_dispatched["ok"] is False
+        assert res_dispatched["found"] is True
+        assert res_dispatched["cancelled_local"] is False
+        assert res_dispatched["cancelled_remote"] is False
+        assert res_dispatched["vendor_task_id"] == "cgt-123"
+        remote.assert_not_awaited()
+        assert not dispatched.done()
+        dispatched.cancel()
         with pytest.raises(asyncio.CancelledError):
-            await task
-        assert task.cancelled() or task.done()
+            await dispatched
+
+        # 3) 先 cancel 后进入 mark_vendor_dispatched → 立刻抛 CancelledError 阻止发单
+        raced = asyncio.create_task(_worker())
+        ag_raced = await reg.register(
+            model_name="seedance2",
+            trace_id="trace-race-1",
+            record_id=43,
+            task=raced,
+        )
+        res_race = await reg.cancel(trace_id="trace-race-1", reason="race")
+        assert res_race["ok"] is True
+        with pytest.raises(asyncio.CancelledError):
+            await reg.mark_vendor_dispatched(ag=ag_raced)
+        with pytest.raises(asyncio.CancelledError):
+            await raced
 
     asyncio.run(_run())
 
@@ -94,10 +128,10 @@ def test_cancel_already_done_task_not_ok():
     asyncio.run(_run())
 
 
-def test_channel_remote_cancel_distinguishes_rh_app_and_comfyui():
-    """remote cancel 是供应商/通道级;未知通道 fail-closed;不读模型 ClassVar。"""
+def test_channel_remote_cancel_uniformly_false():
+    """请求发往上游后一律不允许用户取消，所有通道 supports_remote_cancel / channel_supports_cancel 均 False。"""
     from RH_ComfyUI.models.bridge import AdapterChannel
-    from RH_ComfyUI.rh_models.api import _channel_supports_remote_cancel
+    from RH_ComfyUI.rh_models.api import channel_supports_cancel, _channel_supports_remote_cancel
     from RH_ComfyUI.utils.backends.seedance.channel import SeedanceProviderChannel
     from RH_ComfyUI.utils.backends.seedance.providers.ark import ArkSeedanceProvider
     from RH_ComfyUI.utils.backends.seedance.providers.runninghub import (
@@ -105,40 +139,43 @@ def test_channel_remote_cancel_distinguishes_rh_app_and_comfyui():
     )
 
     class _ComfyModel:
-        supports_remote_cancel = False  # 故意 False:remote 不读模型 ClassVar
+        supports_cancel = True
+        supports_remote_cancel = True
         node = type("N", (), {"backend": "comfyui"})()
 
     class _RhAppModel:
-        supports_remote_cancel = True  # 故意 True:rh_app 仍强制 False
+        supports_cancel = True
+        supports_remote_cancel = True
         node = type("N", (), {"backend": "rh_app"})()
 
     class _SeedanceModel:
-        supports_remote_cancel = False
+        supports_cancel = True
+        supports_remote_cancel = True
         node = type("N", (), {"backend": "seedance"})()
 
-    assert _channel_supports_remote_cancel(_ComfyModel(), "comfyui") is True
-    assert _channel_supports_remote_cancel(_RhAppModel(), "rh_app") is False
-    assert _channel_supports_remote_cancel(_SeedanceModel(), "ark") is True
-    # Seedance RH 视频端点无 cancel(与 Comfy 工作流 runninghub 同名不同 API)
-    assert _channel_supports_remote_cancel(_SeedanceModel(), "runninghub") is False
-    assert _channel_supports_remote_cancel(_ComfyModel(), "runninghub") is True
-    # 未知通道/空名 → False
-    assert _channel_supports_remote_cancel(_SeedanceModel(), "unknown_vendor_xyz") is False
-    assert _channel_supports_remote_cancel(_SeedanceModel(), "") is False
+    for model_obj, ch_name in (
+        (_ComfyModel(), "comfyui"),
+        (_RhAppModel(), "rh_app"),
+        (_SeedanceModel(), "ark"),
+        (_SeedanceModel(), "runninghub"),
+        (_ComfyModel(), "runninghub"),
+        (_SeedanceModel(), "unknown_vendor_xyz"),
+        (_SeedanceModel(), ""),
+        (_SeedanceModel(), "gateway_slot1_seedance"),
+        (_ComfyModel(), "gateway_slot1_gpt_image_2"),
+        (_ComfyModel(), "gateway_slot1_seedream5"),
+    ):
+        assert channel_supports_cancel(model_obj, ch_name) is False
+        assert _channel_supports_remote_cancel(model_obj, ch_name) is False
 
-    # 通道实例:provider 级 override 优先于名字矩阵
     ark_ch = SeedanceProviderChannel(ArkSeedanceProvider)
     rh_ch = SeedanceProviderChannel(RunningHubSeedanceProvider)
-    assert ark_ch.supports_remote_cancel() is True
+    assert ark_ch.supports_remote_cancel() is False
     assert rh_ch.supports_remote_cancel() is False
-    assert _channel_supports_remote_cancel(_SeedanceModel(), "ark", channel=ark_ch) is True
+    assert _channel_supports_remote_cancel(_SeedanceModel(), "ark", channel=ark_ch) is False
     assert _channel_supports_remote_cancel(_SeedanceModel(), "runninghub", channel=rh_ch) is False
-    assert AdapterChannel("comfyui").supports_remote_cancel() is True
+    assert AdapterChannel("comfyui").supports_remote_cancel() is False
     assert AdapterChannel("rh_app").supports_remote_cancel() is False
-    # 网关异步视频/图:名字兜底
-    assert _channel_supports_remote_cancel(_SeedanceModel(), "gateway_slot1_seedance") is True
-    assert _channel_supports_remote_cancel(_ComfyModel(), "gateway_slot1_gpt_image_2") is True
-    assert _channel_supports_remote_cancel(_ComfyModel(), "gateway_slot1_seedream5") is False
 
 
 def test_can_resume_requires_vendor_task_id():
@@ -150,31 +187,6 @@ def test_can_resume_requires_vendor_task_id():
     assert can_resume(backend="minimax-h3", vendor_task_id="tid-1") is True
     assert can_resume(backend="kling", vendor_task_id="v:tid-1") is True
     assert can_resume(backend="seedance", vendor_task_id="") is False
-
-
-def test_all_channels_support_cancel_helper():
-    from RH_ComfyUI.rh_models.api import _all_channels_support_cancel
-
-    assert _all_channels_support_cancel([]) is False
-    assert (
-        _all_channels_support_cancel(
-            [
-                {"name": "ark", "supports_cancel": True},
-                {"name": "runninghub", "supports_cancel": True},
-            ]
-        )
-        is True
-    )
-    assert (
-        _all_channels_support_cancel(
-            [
-                {"name": "ark", "supports_cancel": True},
-                {"name": "rh_app", "supports_cancel": False},
-            ]
-        )
-        is False
-    )
-    assert _all_channels_support_cancel([{"name": "a"}]) is False
 
 
 def test_prompt_in_comfy_queue_parses_shapes():
@@ -260,7 +272,7 @@ def test_resolve_seedance_channel_hard_fail_on_missing():
 
 
 def test_cancel_without_remote_reports_skip():
-    """create 前取消:仅本地 cancel,message 标明无上游。"""
+    """发往上游前取消:仅本地 cancel,message 标明尚未发往上游。"""
 
     async def _run() -> None:
         reg = ActiveTaskRegistry()
@@ -276,11 +288,12 @@ def test_cancel_without_remote_reports_skip():
             task=task,
         )
         result = await reg.cancel(trace_id="trace-no-remote", reason="test")
+        assert result["ok"] is True
         assert result["found"] is True
         assert result["cancelled_local"] is True
         assert result["cancelled_remote"] is False
         assert result.get("remote_skip")
-        assert "尚未 bind" in str(result.get("remote_skip") or result.get("message"))
+        assert "尚未发往上游" in str(result.get("remote_skip") or result.get("message"))
         with pytest.raises(asyncio.CancelledError):
             await task
 
@@ -309,11 +322,12 @@ def test_seedance2_mini_aligned_with_ark():
     res_values = list(mini.node.inputs["resolution"].values or [])
     assert "1080p" not in res_values
     assert set(res_values) == set(fast.node.inputs["resolution"].values or [])
-    assert mini.supports_remote_cancel is True
+    assert mini.supports_cancel is False
+    assert mini.supports_remote_cancel is False
     assert mini.execution_mode == "async_poll"
 
 
-def test_seedance_models_declare_remote_cancel():
+def test_seedance_models_disable_static_cancel():
     from RH_ComfyUI.models.video.defs import (
         Seedance2Def,
         Seedance25Def,
@@ -324,12 +338,12 @@ def test_seedance_models_declare_remote_cancel():
 
     for cls in (Seedance2Def, Seedance25Def, Seedance2FastDef, Seedance15ProDef, Seedance2MiniDef):
         m = cls()
-        assert m.supports_cancel is True
-        assert m.supports_remote_cancel is True
+        assert m.supports_cancel is False
+        assert m.supports_remote_cancel is False
 
 
-def test_comfyui_and_gemini_models_declare_remote_cancel():
-    """comfyui 声明 remote cancel;gemini 生图改为 generate_content 后无远程 cancel;rh_app 也不声明。"""
+def test_comfyui_and_gemini_models_disable_static_cancel():
+    """所有内置模型发往上游后均不允许取消：supports_cancel / supports_remote_cancel 均为 False。"""
     from RH_ComfyUI.models.image.defs import (
         AnimaDef,
         Banana2Def,
@@ -341,20 +355,20 @@ def test_comfyui_and_gemini_models_declare_remote_cancel():
     from RH_ComfyUI.models.video.defs import Wan22VideogenDef
     from RH_ComfyUI.models.speech.defs import IndexTTS2Def, IndexTTS25Def
 
-    for cls in (Qwen2512Def, MossImageDef, Wan22VideogenDef, IndexTTS2Def, AceStep15Def):
-        m = cls()
-        assert m.supports_cancel is True, m.name
-        assert m.supports_remote_cancel is True, f"{m.name} backend={m.node.backend}"
-
-    banana2 = Banana2Def()
-    assert banana2.supports_cancel is True
-    assert banana2.supports_remote_cancel is False
-
-    # rh_app:禁止取消(本地/远程),只能 resume 继续轮询
-    for cls in (AnimaDef, CameraAngleDef, IndexTTS25Def):
+    for cls in (
+        Qwen2512Def,
+        MossImageDef,
+        Wan22VideogenDef,
+        IndexTTS2Def,
+        AceStep15Def,
+        Banana2Def,
+        AnimaDef,
+        CameraAngleDef,
+        IndexTTS25Def,
+    ):
         m = cls()
         assert m.supports_cancel is False, m.name
-        assert m.supports_remote_cancel is False, m.name
+        assert m.supports_remote_cancel is False, f"{m.name} backend={m.node.backend}"
 
 
 def test_comfyui_api_has_cancel_paths():
@@ -423,11 +437,10 @@ def test_happyhorse_cancel_uses_dashscope_post_cancel():
     assert (seen["headers"] or {}).get("Authorization", "").startswith("Bearer ")
 
 
-def test_dispatch_registers_and_cancel(monkeypatch):
-    """dispatch 登记 active task;cancel 会触发 CancelledError 路径。"""
+def test_dispatch_registers_and_cancel_only_before_vendor_submit(monkeypatch):
+    """dispatch 并发槽排队期允许取消并退款；一旦进入 execute_on_channel 即锁定不可取消。"""
     import importlib
 
-    # core.dispatch 包属性 `dispatch` 是函数,遮蔽了子模块;用 importlib 拿真正的 dispatcher 模块
     dispatcher_mod = importlib.import_module("RH_ComfyUI.core.dispatch.dispatcher")
     recorder_mod = importlib.import_module("RH_ComfyUI.core.telemetry.recorder")
 
@@ -441,6 +454,8 @@ def test_dispatch_registers_and_cancel(monkeypatch):
     from RH_ComfyUI.core.routing.registry import model_registry
 
     dispatch = dispatcher_mod.dispatch
+    entered = asyncio.Event()
+    release = asyncio.Event()
 
     class _SlowModel(AIGCGenerationBase):
         name = "slow_cancel_model"
@@ -448,26 +463,31 @@ def test_dispatch_registers_and_cancel(monkeypatch):
         modality = TaskType.IMAGE
         card = ModelCard(description="test")
         point_cost = 1
-        supports_cancel = True
+        max_concurrency = 1
 
         def input_schema(self) -> dict[str, PortSpec]:
             return {"prompt": PortSpec(type=PortType.TEXT, required=True)}
 
         def channel_bindings(self) -> list[ChannelBinding]:
-            return [ChannelBinding(LocalChannel("local"))]
+            return [ChannelBinding(LocalChannel("local_cancel_test"))]
 
         async def execute_on_channel(
             self, request: GenerationRequest, binding: ChannelBinding, *, on_progress: Optional[Any] = None
         ) -> NodeOutput:
-            await asyncio.sleep(30)
+            entered.set()
+            await release.wait()
             return NodeOutput(status="ok", output_type="image", data=b"x", mime_type="image/png")
 
     class _Policy(BillingPolicy):
+        def __init__(self) -> None:
+            self.refunded_count = 0
+
         async def reserve(self, ctx: BillingContext, cost: int) -> BillingReservation:
             return BillingReservation(cost=cost, context=ctx)
 
         async def refund(self, reservation: BillingReservation) -> None:
             reservation.refunded = True
+            self.refunded_count += 1
 
     model = _SlowModel()
     model_registry.register(model)
@@ -476,28 +496,55 @@ def test_dispatch_registers_and_cancel(monkeypatch):
         monkeypatch.setattr(recorder_mod, "record_dispatch", AsyncMock())
         monkeypatch.setattr(dispatcher_mod, "_resolve_timeout", lambda: 0.0)
 
-        req = GenerationRequest(task_type=TaskType.IMAGE, prompt="hi", model="slow_cancel_model")
-        req.trace_id = "dispatch-cancel-trace"
-        ctx = DispatchContext(
+        policy1 = _Policy()
+        policy2 = _Policy()
+        req1 = GenerationRequest(task_type=TaskType.IMAGE, prompt="hi", model="slow_cancel_model")
+        req1.trace_id = "dispatch-running-trace"
+        ctx1 = DispatchContext(
             billing=BillingContext(user_id="u1", bot_id="b", entry_point="http"),
-            policy=_Policy(),
-            trace_id="dispatch-cancel-trace",
+            policy=policy1,
+            trace_id="dispatch-running-trace",
+        )
+        req2 = GenerationRequest(task_type=TaskType.IMAGE, prompt="hi2", model="slow_cancel_model")
+        req2.trace_id = "dispatch-queued-trace"
+        ctx2 = DispatchContext(
+            billing=BillingContext(user_id="u2", bot_id="b", entry_point="http"),
+            policy=policy2,
+            trace_id="dispatch-queued-trace",
         )
 
-        async def _run_and_cancel() -> dict:
-            task = asyncio.create_task(dispatch(req, ctx))
-            for _ in range(50):
-                if get_active_task_registry().get_by_trace("dispatch-cancel-trace"):
-                    break
-                await asyncio.sleep(0.02)
-            result = await cancel_generation(trace_id="dispatch-cancel-trace")
-            assert result["found"] is True
-            with pytest.raises(asyncio.CancelledError):
-                await task
-            return result
+        async def _run_and_cancel() -> None:
+            # 任务 1 占住唯一槽并进入 execute_on_channel → 不可取消
+            t1 = asyncio.create_task(dispatch(req1, ctx1))
+            await asyncio.wait_for(entered.wait(), timeout=2.0)
 
-        out = asyncio.run(_run_and_cancel())
-        assert out["cancelled_local"] is True
+            res1 = await cancel_generation(trace_id="dispatch-running-trace")
+            assert res1["found"] is True
+            assert res1["ok"] is False
+            assert res1["cancelled_local"] is False
+            assert not t1.done()
+
+            # 任务 2 卡在并发槽排队(尚未发单) → 允许取消并退款
+            t2 = asyncio.create_task(dispatch(req2, ctx2))
+            for _ in range(50):
+                if get_active_task_registry().get_by_trace("dispatch-queued-trace"):
+                    break
+                await asyncio.sleep(0.01)
+            res2 = await cancel_generation(trace_id="dispatch-queued-trace")
+            assert res2["found"] is True
+            assert res2["ok"] is True
+            assert res2["cancelled_local"] is True
+            with pytest.raises(asyncio.CancelledError):
+                await t2
+            assert policy2.refunded_count == 1
+
+            # 放行任务 1 正常完成，未受取消影响
+            release.set()
+            done1 = await t1
+            assert done1.data == b"x"
+            assert policy1.refunded_count == 0
+
+        asyncio.run(_run_and_cancel())
     finally:
         model_registry.unregister(model.name)
 
@@ -1058,26 +1105,6 @@ def test_gateway_task_failed_is_definitive_resume_error() -> None:
         del sys.modules[module_name]
 
 
-def test_provider_supports_remote_cancel_fail_closed():
-    from RH_ComfyUI.core.dispatch.resume import _provider_supports_remote_cancel
-
-    class _NoMethod:
-        pass
-
-    class _Yes:
-        def supports_remote_cancel(self) -> bool:
-            return True
-
-    class _Boom:
-        def supports_remote_cancel(self) -> bool:
-            raise RuntimeError("x")
-
-    assert _provider_supports_remote_cancel(None) is False
-    assert _provider_supports_remote_cancel(_NoMethod()) is False
-    assert _provider_supports_remote_cancel(_Yes()) is True
-    assert _provider_supports_remote_cancel(_Boom()) is False
-
-
 def test_best_effort_skips_when_remote_already_attempted():
     """cancel_generation 已尝试上游后,CancelledError 兜底不再二次 DELETE。"""
 
@@ -1163,7 +1190,7 @@ def test_rh_app_cannot_cancel_only_resume():
         assert out["ok"] is False
         assert out["cancelled_local"] is False
         assert out["cancelled_remote"] is False
-        assert "不支持取消" in out["message"]
+        assert "无法取消" in out["message"]
         # 任务仍在跑
         assert not task.done()
         task.cancel()

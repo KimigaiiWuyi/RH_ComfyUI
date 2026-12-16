@@ -386,12 +386,8 @@ async def _fit_total_audio_budget(
 
 
 class SeedanceVideoModel(VideoPipelineModel):
-    """Seedance 2.0:多参考(图+视频+音频 合计≤12)/首尾帧/单图/纯文本
+    """Seedance 2.0:多参考(图+视频+音频 合计≤12)/首尾帧/单图/纯文本。"""
 
-    火山方舟 / 网关异步任务支持 DELETE 取消(supports_remote_cancel=True)。
-    """
-
-    supports_remote_cancel = True
     # 参考视频时长:2.0 官方 2~15s;2.5 覆盖为 2~30s
     ref_video_min_s = 2.0
     ref_video_max_s = 15.0
@@ -845,8 +841,6 @@ class HappyHorseVideoModel(VideoPipelineModel):
     - 显式 task_mode=edit → happyhorse-1.1-video-edit
     """
 
-    supports_remote_cancel = True  # DashScope POST /tasks/{id}/cancel(仅 PENDING)
-
     MAX_IMAGES = 9
     MAX_VIDEOS = 1
 
@@ -967,10 +961,8 @@ class MiniMaxH3VideoModel(VideoPipelineModel):
     """MiniMax H3:官方四种模式(文生 / 图生首帧或尾帧 / 首尾帧 / 全能参考)
 
     与 Seedance 2.0/2.5 同构:task_mode 显式选模式,frame_mode 细化图片角色。
-    官方仅 queued 可远程取消;running 上游拒绝 DELETE,本地仍停轮询。
+    任务 id 走 vendor_task_id 支持 resume_poll;发往上游后不支持取消。
     """
-
-    supports_remote_cancel = True
 
     MAX_IMAGES = 9
     MAX_VIDEOS = 3
@@ -1156,10 +1148,8 @@ class Wan30VideoModel(VideoPipelineModel):
     """万相 3.0:对齐 Seedance 2.0 的文生 / 首帧 / 首尾帧 / 多参考,另加参考文件
 
     官方 media:first_frame / last_frame 与 reference_* / file / link 互斥。
-    DashScope POST /tasks/{id}/cancel(仅 PENDING)。
+    任务 id 走 vendor_task_id 支持 resume_poll;发往上游后不支持取消。
     """
-
-    supports_remote_cancel = True
 
     MAX_IMAGES = 10
     MAX_VIDEOS = 5
@@ -1304,12 +1294,9 @@ class Wan30VideoModel(VideoPipelineModel):
 class GeminiOmniVideoModel(VideoPipelineModel):
     """Gemini Omni 视频(Interactions API):文生/图生/首尾帧/多图参考/视频编辑续拍
 
-    background interaction 可 ``interactions.cancel`` 远端取消
-    (supports_remote_cancel=True);任务 id 走 vendor_task_id 支持 resume_poll。
+    任务 id 走 vendor_task_id 支持 resume_poll;发往上游后不支持取消。
     原生音频常开(上游无静音开关,generate_audio 端口不暴露)。
     """
-
-    supports_remote_cancel = True
 
     def __init__(self, node: NodeDef) -> None:
         super().__init__(node)
@@ -1401,10 +1388,7 @@ class HappyWanVideoModel(VideoPipelineModel):
     """HappyWan:文生 / 首帧 / 尾帧 / 首尾帧 / 全能参考(≤70) / 编辑 / 续写。
 
     阿里云百炼业务空间专属域名({WorkspaceId}.{region}.maas.aliyuncs.com) + fal / 外部插件通道。
-    DashScope / fal / 外部插件通道均支持远端取消(supports_remote_cancel=True)。
     """
-
-    supports_remote_cancel = True
 
     MAX_IMAGES = 50
     MAX_VIDEOS = 10

@@ -177,10 +177,8 @@ class SeedanceProviderChannel(ProviderChannel):
         return mask_api_key(self._resolve_creds().api_key or "")
 
     def supports_remote_cancel(self) -> bool:
-        """跟 provider 是否 override 了非 no-op ``delete``(ark/网关 True,runninghub False)。"""
-        from .provider import SeedanceProvider
-
-        return self._provider_cls.delete is not SeedanceProvider.delete
+        """发往上游后不允许用户取消(Ark DELETE 会删除已终态记录,RH 无取消接口)。"""
+        return False
 
     def supports_request(self, request: GenerationRequest) -> bool:
         """能力预检:不发起 HTTP,仅复用 provider.can_handle_spec()。

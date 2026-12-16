@@ -65,10 +65,13 @@ class _FakeRegistry:
     """极简 ActiveGeneration 替身:只为让 _attempt_phase 读到 vendor_task_id。"""
 
     def __init__(self) -> None:
-        self.ag = SimpleNamespace(vendor_task_id=None, cancel_remote=None)
+        self.ag = SimpleNamespace(vendor_task_id=None, cancel_remote=None, vendor_dispatched=False)
 
     def current(self) -> Any:
         return self.ag
+
+    async def mark_vendor_dispatched(self) -> None:
+        self.ag.vendor_dispatched = True
 
 
 class _FailoverModel(AIGCGenerationBase):

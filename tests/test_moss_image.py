@@ -58,8 +58,8 @@ def test_moss_image_is_one_model_with_two_suppliers():
         assert node.inputs["width"].default == MOSS_IMAGE_WIDTH
         assert node.inputs["height"].default == MOSS_IMAGE_HEIGHT
     assert model.supports_edit is False
-    assert model.supports_cancel is True
-    assert model.supports_remote_cancel is True
+    assert model.supports_cancel is False
+    assert model.supports_remote_cancel is False
     assert model._node_for("rh_app") is app
     assert model._node_for("comfyui") is local
     names = [binding.channel.name for binding in model.channel_bindings()]
@@ -68,7 +68,7 @@ def test_moss_image_is_one_model_with_two_suppliers():
     by_name = {binding.channel.name: binding for binding in model.channel_bindings()}
     assert by_name["comfyui"].vendor_model == "moss-image.json"
     assert by_name["rh_app"].vendor_model == MOSS_IMAGE_APP_ID
-    assert by_name["comfyui"].channel.supports_remote_cancel() is True
+    assert by_name["comfyui"].channel.supports_remote_cancel() is False
     assert by_name["rh_app"].channel.supports_remote_cancel() is False
 
 
@@ -141,24 +141,30 @@ def test_moss_image_enable_lists_use_one_name():
     assert apps.options is not None and "moss-image-app" not in apps.options
 
 
-def test_moss_image_aligns_cancel_with_supplier():
+def test_moss_image_blocks_cancel_after_vendor_dispatch():
+    from contextlib import suppress
+
     from RH_ComfyUI.core.dispatch.active_tasks import get_active_task_registry
 
     async def _run() -> None:
         registry = get_active_task_registry()
+        worker = asyncio.create_task(asyncio.sleep(30))
         ag = await registry.register(
             model_name="moss-image",
-            trace_id="moss-image-align-cancel",
+            trace_id="moss-image-dispatched-cancel",
+            task=worker,
             allow_cancel=True,
         )
         try:
-            model = MossImageDef()
-            assert registry.current() is ag
-            model._align_cancel("rh_app")
-            assert ag.allow_cancel is False
-            model._align_cancel("comfyui")
-            assert ag.allow_cancel is True
+            await registry.mark_vendor_dispatched(ag=ag)
+            out = await registry.cancel(trace_id="moss-image-dispatched-cancel")
+            assert out["ok"] is False
+            assert out["cancelled_local"] is False
+            assert not worker.done()
         finally:
             await registry.unregister(ag)
+            worker.cancel()
+            with suppress(asyncio.CancelledError):
+                await worker
 
     asyncio.run(_run())

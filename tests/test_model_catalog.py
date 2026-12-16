@@ -72,7 +72,7 @@ class _PureAbcModel(ImageGenerationBase):
 
 
 def test_catalog_cancel_flags_match_channels_and_rh_app():
-    """/models 取消能力:顶层 = 通道 OR;rh_app 顶层与通道均为 false(HTTP 契约)。"""
+    """/models 取消能力:请求发往上游后一律不可取消,所有模型与通道均为 false(HTTP 契约)。"""
     from RH_ComfyUI.models import discover_builtin_models
     from RH_ComfyUI.utils.backends import init_backends
 
@@ -82,48 +82,15 @@ def test_catalog_cancel_flags_match_channels_and_rh_app():
         catalog = asyncio.run(build_model_catalog(include_unavailable=True))
         by_name = {m["name"]: m for m in catalog["models"]}
 
-        # rh_app:不能取消
-        for name in ("anima", "rh_camera_angle", "IndexTTS2.5", "rh_voice_cover"):
-            if name not in by_name:
-                continue
-            m = by_name[name]
+        for name, m in by_name.items():
             assert m["supports_cancel"] is False, name
             assert m["supports_remote_cancel"] is False, name
             for ch in m.get("channels") or []:
                 assert ch.get("supports_cancel") is False, (name, ch)
                 assert ch.get("supports_remote_cancel") is False, (name, ch)
 
-        # moss-image:同一名字两个供应商;顶层 OR 为 true,rh_app 通道仍不可取消
         assert "moss-image" in by_name
         assert "moss-image-app" not in by_name
-        moss = by_name["moss-image"]
-        assert moss["supports_cancel"] is True
-        assert moss["supports_remote_cancel"] is True
-        moss_channels = moss["channels"]
-        assert isinstance(moss_channels, list)
-        moss_by_name: dict[str, dict[str, object]] = {}
-        for ch in moss_channels:
-            assert isinstance(ch, dict)
-            ch_name = ch["name"]
-            assert isinstance(ch_name, str)
-            moss_by_name[ch_name] = ch
-        assert moss_by_name["comfyui"]["supports_cancel"] is True
-        assert moss_by_name["comfyui"]["supports_remote_cancel"] is True
-        assert moss_by_name["rh_app"]["supports_cancel"] is False
-        assert moss_by_name["rh_app"]["supports_remote_cancel"] is False
-
-        # seedance:顶层与通道 OR 一致;ark 可 remote,runninghub 视频端不可
-        if "seedance2" in by_name:
-            m = by_name["seedance2"]
-            ch_map = {c["name"]: c for c in (m.get("channels") or [])}
-            any_local = any(c.get("supports_cancel") for c in ch_map.values())
-            any_remote = any(c.get("supports_remote_cancel") for c in ch_map.values())
-            assert m["supports_cancel"] is any_local
-            assert m["supports_remote_cancel"] is any_remote
-            if "ark" in ch_map:
-                assert ch_map["ark"].get("supports_remote_cancel") is True
-            if "runninghub" in ch_map:
-                assert ch_map["runninghub"].get("supports_remote_cancel") is False
     finally:
         model_registry.clear()
 

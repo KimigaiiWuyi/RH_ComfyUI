@@ -311,16 +311,12 @@ class CancelTaskResult(_Base):
     response_model=CancelTaskResult,
 )
 async def cancel_running_task(body: CancelTaskBody) -> dict[str, object]:
-    """取消本进程内进行中的生成。
+    """取消本进程内尚未发往上游的排队中生成任务。
 
-    调用方应先读 ``GET /api/RH_ComfyUI/models`` 的 ``supports_cancel``
-    (或多通道时当前通道的 ``channels[].supports_cancel``);为 false 时
-    **不要**调本接口(如 rh_app 一律不可取消,只能 resume)。
+    请求一旦发往上游即不允许取消(返回 ``ok=false`` 且不中断轮询),
+    仅排队等待并发槽位等尚未发单的阶段可取消并退款。
 
     用 ``trace_id``(推荐,与提交时相同)或 ``record_id``(统计表主键)定位。
-    支持 remote 的通道会先 DELETE 上游,再中断本地 Task;
-    dispatch 记 ``status=cancelled`` 并退款。``supports_cancel=false``
-    的进行中任务会返回 ok=false(与目录能力一致)。
 
     例::
 

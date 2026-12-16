@@ -73,11 +73,10 @@ class ProviderChannel(ABC):
         return {name: prefix}
 
     def supports_remote_cancel(self) -> bool:
-        """该供应商通道创建上游任务后是否可 DELETE/cancel。
+        """发往上游后是否允许用户远程取消(现统一默认 False)。
 
-        **供应商级能力**,与模型 ClassVar 无关。默认 False(未知/无 cancel API);
-        真有上游取消的通道(ark / comfyui / gemini / dashscope / 网关异步等)覆盖为 True。
-        目录 ``channels[].supports_remote_cancel`` 与顶层 OR 均以此为准。
+        请求一旦发往上游均不允许用户取消,避免运行中拒退或误删已终态记录。
+        保留方法供外部通道兼容;目录与看板均按 engine 统一策略输出 False。
         """
         return False
 

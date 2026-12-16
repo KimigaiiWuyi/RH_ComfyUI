@@ -328,7 +328,7 @@ def test_channel_gates_and_shared_inflight(monkeypatch: pytest.MonkeyPatch) -> N
     assert "FAL_Enable" in asyncio.run(_reason())
     _patch_cfg(monkeypatch, FAL_Enabled_Models=[])
     assert "FAL_Enabled_Models" in asyncio.run(_reason())
-    assert a.supports_remote_cancel() is True
+    assert a.supports_remote_cancel() is False
     assert a.audit_key_prefix()
 
 

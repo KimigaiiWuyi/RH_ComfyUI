@@ -19,7 +19,7 @@ from datetime import datetime
 
 from gsuid_core.logger import logger
 
-from ..rh_models.api import channel_supports_cancel
+from ..rh_models.api import channel_supports_cancel, _channel_supports_remote_cancel
 from ..core.base.generation import AIGCGenerationBase
 from ..core.channels.channel import ChannelBinding, ProviderChannel
 
@@ -291,7 +291,7 @@ async def build_dashboard_snapshot() -> DashboardSnapshot:
             pool = load.get(name)
             inflight = pool["inflight"] if pool is not None else 0
             limit = pool["limit"] if pool is not None else 0
-            remote_cancel = bool(channel.supports_remote_cancel())
+            remote_cancel = _channel_supports_remote_cancel(model, name, channel=channel)
             channel_available = await _safe_channel_available(channel)
 
             channels.append(

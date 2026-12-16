@@ -20,87 +20,41 @@
 
 ---
 
-## 20.2 主动取消
+## 20.2 主动取消（2026-12 收紧：仅允许发往上游前取消）
 
-### 流程
+### 流程与互斥边界
 
 ```
+dispatch()
+  → active_reg.register(..., vendor_dispatched=False)
+  → 排队等待 channel_slot / channel_slot_for_model（此阶段可 cancel_generation）
+  → active_reg.mark_vendor_dispatched()      # 与 cancel_generation 共用 _lock 互斥
+  → notify_vendor_create_starting()          # 触发 vendor_create_hook 通知调用方即将发单
+  → execute_on_channel()                     # 此后一律拒绝取消，继续跑完并出图
+
 cancel_generation(trace_id | record_id)
-  → 查 ActiveTaskRegistry
-  → 若有 cancel_remote 且未尝试过: await cancel_remote()  # 上游 DELETE/cancel
-  → task.cancel()                                        # 本进程 asyncio.Task
-  → dispatch except CancelledError
-       → record_dispatch(status=cancelled) + policy.refund
+  → 锁内查 ActiveTaskRegistry
+  → 若已结束 / vendor_dispatched=True / 已有 vendor_task_id → 直接返回 ok=False，不杀协程、不调上游
+  → 仅当尚未发往上游: 标 cancel_claimed=True + task.cancel()
+  → dispatch except CancelledError → record_dispatch(status=cancelled) + policy.refund
 ```
 
-- **仅本进程有效**;多 worker 只能取消本 worker 登记的任务。
-- 上游取消失败仍继续本地 cancel(日志 warning)。
+- **仅本进程有效**；且**仅允许取消尚未发往上游的排队/准备中任务**。
+- **为什么全部上游均不允许发单后取消**：
+  - 同步端（`gemini-image` / `azure_image` / `seedream` / `minimax-h3-image` / `dashscope_image` / `tx_aiart` / TTS / ASR）与 `rh_app` / `kling` / `runninghub`（Seedance）无上游取消 API；
+  - `dashscope` / `fal` / `minimax-h3` 仅排队 `PENDING/queued` 可取消，进入运行态即拒绝；
+  - `ark` / 聚合网关 `DELETE` 对已终态任务也会返回 200/204（删除任务记录），极易误判取消成功而退款、实际厂商照常扣费；
+  - 本地 ComfyUI `/interrupt` 为全局打断且会误伤同机并发任务，RunningHub ComfyUI `code=807`（任务不存在/已结束）也会导致误退。
+- `bind_vendor_task(..., cancel_remote=...)` 保留签名与字段供外部插件兼容及 `VendorTaskNotDurable`（写库失败兜底）内部清理，**用户取消路径不再触发上游 DELETE**。
 
-### 能力声明(只增不改)
+### 能力声明（HTTP 契约字段保留，统一收口为 False）
 
-| 字段 | 层级 | 含义 |
+| 字段 | 层级 | 现行值与含义 |
 |------|------|------|
-| `supports_cancel` | 模型 / 通道 | 本进程进行中任务可被打断;未知模型 **False** |
-| `supports_remote_cancel` | **供应商/通道** | 创建上游任务后可远程 cancel/DELETE;未知供应商 **False** |
+| `supports_cancel` | 模型 / 通道 | 统一 `false`（发往上游后一律不可取消；发单前排队阶段是否可取消由调用方按自身运行时状态判定） |
+| `supports_remote_cancel` | 供应商 / 通道 | 统一 `false`（含外部注入通道，在 `rh_models/api.py` 统一收口） |
 
-**`supports_remote_cancel` 是供应商级**,不是模型 ClassVar:
-- 真值源:`ProviderChannel.supports_remote_cancel()`(ark/comfyui/gemini/dashscope/
-  网关异步等覆盖;默认 False)
-- 目录:`_channel_supports_remote_cancel(..., channel=)` → `channels[]`;顶层 = OR
-- 模型 ClassVar 仅软提示,不参与目录 remote 判定
-- **禁止**因共用 `RH_apikey` 把 AI 应用(`rh_app`)误标为可 cancel
-
-### `rh_app` ≠ `comfyui`(必背)
-
-即便共用 RunningHub `RH_apikey`,backend / API 完全不同:
-
-| backend / channel | 上游形态 | remote cancel | resume-poll |
-|-------------------|----------|---------------|-------------|
-| **`comfyui`** | 本地 Comfy 或 RH **工作流** `POST /prompt` | ✅ 本地 queue+interrupt 或 RH `POST /task/openapi/cancel` | ✅ `/history` |
-| **`rh_app`** | RH **AI 应用** `/openapi/v2/run/ai-app` | ❌ **禁止**本地/远程 cancel(只能 resume 继续) | ✅ `/openapi/v2/query` |
-| Seedance `ark` | 方舟 generations tasks | ✅ `DELETE .../tasks/{id}` | ✅ poll |
-| Seedance 通道名 `runninghub` | Seedance RH 视频端点(**不是** Comfy 工作流 cancel 那条) | 跟模型 flag | ✅ poll |
-| HappyHorse `dashscope` | DashScope async | ✅ `POST .../tasks/{id}/cancel`(**仅 PENDING**) | ✅ poll |
-| HappyWan `dashscope` / `fal` | 百炼业务空间 async / fal 队列 | ✅ `dashscope` 仅 PENDING / `fal` 仅队列 | ✅ poll(保留 `mov` MIME) |
-| 可灵 `kling` / 外部 `*_kling` | 可灵异步任务 | ❌ 无上游 cancel 端点(本地仍可打断) | ✅ `/tasks` poll(经通道 `get_resume_client()`) |
-| MiniMax H3 `minimax-h3` | `DELETE /v2/video_generation/{id}` | ✅ **仅 queued** 可取消;running 上游拒绝,本地仍停轮询 | ✅ `GET /v2/query/video_generation/{id}`(7 天) |
-| Gemini 生图 | `generate_content` 单次请求 | ❌ 无上游 task(本地仍可打断) | 仅历史 interaction id |
-
-桥接模型(`models/bridge.py`):仅 `node.backend in ("comfyui", "gemini-image")`
-时默认 `supports_remote_cancel=True`;**`rh_app` 保持 False**。
-
-### 目录 `/models` 透出(引擎与调用方统一契约)
-
-调用方**只根据** `GET /api/RH_ComfyUI/models` 决定能否取消,禁止写死模型名:
-
-| 读哪个字段 | 何时 |
-|------------|------|
-| 模型顶层 `supports_cancel` | 单通道 / 粗粒度 UI |
-| `channels[当前通道].supports_cancel` | 多通道(如 Seedance 选 ark vs runninghub) |
-
-- 顶层 = 各通道 `supports_*` 的 **OR**(实现 `_aggregate_cancel_flags`)
-- `rh_app`:顶层与通道全 **false**(只能 resume)
-- 未知模型/未知供应商通道:**false**(fail-closed;宿主 cancel 门禁同此)
-- `POST /tasks/cancel` 与上述标志一致:false 时 `ok=false`
-
-```json
-{
-  "execution_mode": "async_poll",
-  "supports_cancel": true,
-  "supports_remote_cancel": true,
-  "channels": [
-    {
-      "name": "ark",
-      "vendor_model": "...",
-      "available": true,
-      "supports_cancel": true,
-      "supports_remote_cancel": true
-    }
-  ]
-}
-```
-
-`tests/test_http_contract.py` + `test_model_catalog` 冻结/回归上述字段;加字段补 golden,禁止删改。
+`tests/test_http_contract.py` + `test_model_catalog.py` + `test_cancel_generation.py` 冻结并回归上述字段与边界。
 
 ### 宿主侧取消(非本插件职责,交接备忘)
 

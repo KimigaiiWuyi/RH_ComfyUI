@@ -62,7 +62,7 @@ class MiniMaxH3Channel(ProviderChannel):
         self._cached: Optional[MiniMaxH3Provider] = None
 
     def supports_remote_cancel(self) -> bool:
-        return True
+        return False
 
     def _resolve_credentials(self) -> tuple[str, bool, str]:
         resolved = self._resolve()

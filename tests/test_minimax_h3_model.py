@@ -47,7 +47,7 @@ def test_node_name_and_schema():
     assert "adaptive" not in (schema["ratio"].values or [])
     assert "auto" not in (schema["ratio"].values or [])
     assert "generate_audio" not in schema
-    assert m.supports_remote_cancel is True
+    assert m.supports_remote_cancel is False
 
 
 def test_point_range_dynamic():

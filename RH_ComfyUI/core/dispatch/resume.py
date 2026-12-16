@@ -222,21 +222,6 @@ def provider_terminal_error(error: BaseException) -> ResumeFailedError | None:
 
 
 @runtime_checkable
-class _RemoteCancelCapable(Protocol):
-    def supports_remote_cancel(self) -> bool: ...
-
-
-@runtime_checkable
-class _HasDelete(Protocol):
-    async def delete(self, task_id: str) -> None: ...
-
-
-@runtime_checkable
-class _HasDeleteTask(Protocol):
-    async def delete_task(self, task_id: str) -> None: ...
-
-
-@runtime_checkable
 class _HasPollUntilDone(Protocol):
     def poll_until_done(self, *args: Any, **kwargs: Any) -> Any: ...
 
@@ -267,18 +252,6 @@ def _update_claimed_rows(result: object) -> bool:
         return rowcount > 0
     logger.warning(f"[resume_poll] finalize 无 rowcount: {type(result)!r}")
     return False
-
-
-def _provider_supports_remote_cancel(provider: object | None) -> bool:
-    """fail-closed:缺方法或抛错 → 不挂 remote cancel。"""
-    if provider is None:
-        return False
-    if not isinstance(provider, _RemoteCancelCapable):
-        return False
-    try:
-        return bool(provider.supports_remote_cancel())
-    except Exception:  # noqa: BLE001
-        return False
 
 
 def _node_backend(model_obj: Any) -> str:
@@ -1332,6 +1305,7 @@ async def resume_poll(
                 trace_id=trace_id,
                 record_id=record_id,
                 allow_cancel=False,
+                vendor_dispatched=True,
             )
             ch_name = channel or "kling"
             await reg.bind_vendor_task(
@@ -1351,26 +1325,21 @@ async def resume_poll(
             finally:
                 await reg.unregister(ag)
         elif backend == "fal":
-            # fal 有官方 PUT 取消,resume 时同样挂上 vendor 任务号
+            # resume 任务均已发往上游,锁定不可取消,仅继续轮询
             from .active_tasks import get_active_task_registry
-            from ...utils.backends.fal.api import FalAPI
-            from ...utils.backends.fal.catalog import app_prefix
 
-            api = FalAPI()
             reg = get_active_task_registry()
             ag = await reg.register(
                 model_name=model,
                 trace_id=trace_id,
                 record_id=record_id,
+                allow_cancel=False,
+                vendor_dispatched=True,
             )
-
-            async def _cancel_fal() -> None:
-                await api.cancel(vendor_task_id, app=app_prefix(model))
-
             await reg.bind_vendor_task(
                 vendor_task_id=vendor_task_id,
                 channel_name="fal",
-                cancel_remote=_cancel_fal,
+                cancel_remote=None,
                 ag=ag,
             )
             try:
@@ -1391,6 +1360,7 @@ async def resume_poll(
                 trace_id=trace_id,
                 record_id=record_id,
                 allow_cancel=False,
+                vendor_dispatched=True,
             )
             await reg.bind_vendor_task(
                 vendor_task_id=vendor_task_id,
@@ -1503,26 +1473,19 @@ async def _resume_seedance_with_cancel(**kwargs: Any) -> GenerationResult:
     model = kwargs["model"]
     channel = kwargs.get("channel") or ""
     vendor_task_id = kwargs["vendor_task_id"]
-    ch, ch_name = _resolve_seedance_channel(channel, model)
-    provider = _provider_from_channel(ch, ch_name)
+    _ch, ch_name = _resolve_seedance_channel(channel, model)
 
     reg = get_active_task_registry()
     ag = await reg.register(
         model_name=model,
         trace_id=kwargs.get("trace_id") or "",
         record_id=kwargs.get("record_id"),
+        allow_cancel=False,
+        vendor_dispatched=True,
     )
-    cancel_remote = None
-    if isinstance(provider, _HasDelete) and _provider_supports_remote_cancel(provider):
-        p = provider
-
-        async def _cancel() -> None:
-            await p.delete(vendor_task_id)
-
-        cancel_remote = _cancel
     await reg.bind_vendor_task(
         vendor_task_id=vendor_task_id,
-        cancel_remote=cancel_remote,
+        cancel_remote=None,
         channel_name=ch_name,
         ag=ag,
     )
@@ -1543,29 +1506,18 @@ async def _resume_happyhorse_with_cancel(**kwargs: Any) -> GenerationResult:
     model = kwargs["model"]
     vendor_task_id = kwargs["vendor_task_id"]
     channel = kwargs.get("channel") or ""
-    ch, ch_name = _resolve_happyhorse_channel(channel, model)
-    try:
-        provider = _provider_from_channel(ch, ch_name)
-    except ResumeNotSupportedError:
-        provider = None
+    _ch, ch_name = _resolve_happyhorse_channel(channel, model)
     reg = get_active_task_registry()
     ag = await reg.register(
         model_name=model,
         trace_id=kwargs.get("trace_id") or "",
         record_id=kwargs.get("record_id"),
+        allow_cancel=False,
+        vendor_dispatched=True,
     )
-    cancel_remote = None
-    # fail-closed:与 Seedance 一致,缺方法不默认 True
-    if isinstance(provider, _HasDelete) and _provider_supports_remote_cancel(provider):
-        p = provider
-
-        async def _cancel() -> None:
-            await p.delete(vendor_task_id)
-
-        cancel_remote = _cancel
     await reg.bind_vendor_task(
         vendor_task_id=vendor_task_id,
-        cancel_remote=cancel_remote,
+        cancel_remote=None,
         channel_name=ch_name,
         ag=ag,
     )
@@ -1649,28 +1601,18 @@ async def _resume_minimax_h3_with_cancel(**kwargs: Any) -> GenerationResult:
     model = kwargs["model"]
     vendor_task_id = kwargs["vendor_task_id"]
     channel = kwargs.get("channel") or ""
-    ch, ch_name = _resolve_minimax_h3_channel(channel, model)
-    try:
-        provider = _provider_from_channel(ch, ch_name)
-    except ResumeNotSupportedError:
-        provider = None
+    _ch, ch_name = _resolve_minimax_h3_channel(channel, model)
     reg = get_active_task_registry()
     ag = await reg.register(
         model_name=model,
         trace_id=kwargs.get("trace_id") or "",
         record_id=kwargs.get("record_id"),
+        allow_cancel=False,
+        vendor_dispatched=True,
     )
-    cancel_remote = None
-    if isinstance(provider, _HasDelete) and _provider_supports_remote_cancel(provider):
-        p = provider
-
-        async def _cancel() -> None:
-            await p.delete(vendor_task_id)
-
-        cancel_remote = _cancel
     await reg.bind_vendor_task(
         vendor_task_id=vendor_task_id,
-        cancel_remote=cancel_remote,
+        cancel_remote=None,
         channel_name=ch_name,
         ag=ag,
     )
@@ -1687,38 +1629,22 @@ async def _resume_minimax_h3_with_cancel(**kwargs: Any) -> GenerationResult:
 
 async def _resume_comfyui_with_cancel(**kwargs: Any) -> GenerationResult:
     from .active_tasks import get_active_task_registry
-    from ...utils.backends import backend_registry
-    from ...utils.backends.comfyui.api import ComfyUIAPI
 
     model = kwargs["model"]
     vendor_task_id = kwargs["vendor_task_id"]
     channel = kwargs.get("channel") or "comfyui"
-    adapter = backend_registry.get("comfyui")
-    api: ComfyUIAPI | None = None
-    if adapter is not None:
-        try:
-            maybe_api = object.__getattribute__(adapter, "api")
-        except AttributeError:
-            maybe_api = None
-        if isinstance(maybe_api, ComfyUIAPI):
-            api = maybe_api
 
     reg = get_active_task_registry()
     ag = await reg.register(
         model_name=model,
         trace_id=kwargs.get("trace_id") or "",
         record_id=kwargs.get("record_id"),
+        allow_cancel=False,
+        vendor_dispatched=True,
     )
-    cancel_remote = None
-    if api is not None:
-
-        async def _cancel() -> None:
-            await api.cancel_task(vendor_task_id)
-
-        cancel_remote = _cancel
     await reg.bind_vendor_task(
         vendor_task_id=vendor_task_id,
-        cancel_remote=cancel_remote,
+        cancel_remote=None,
         channel_name=channel,
         ag=ag,
     )
@@ -1735,24 +1661,20 @@ async def _resume_comfyui_with_cancel(**kwargs: Any) -> GenerationResult:
 
 async def _resume_gemini_with_cancel(**kwargs: Any) -> GenerationResult:
     from .active_tasks import get_active_task_registry
-    from ...utils.backends.gemini_image.api import GeminiImageAPI
 
     model = kwargs["model"]
     vendor_task_id = kwargs["vendor_task_id"]
-    api = GeminiImageAPI()
     reg = get_active_task_registry()
     ag = await reg.register(
         model_name=model,
         trace_id=kwargs.get("trace_id") or "",
         record_id=kwargs.get("record_id"),
+        allow_cancel=False,
+        vendor_dispatched=True,
     )
-
-    async def _cancel() -> None:
-        await api.cancel_interaction(vendor_task_id)
-
     await reg.bind_vendor_task(
         vendor_task_id=vendor_task_id,
-        cancel_remote=_cancel,
+        cancel_remote=None,
         channel_name="gemini",
         ag=ag,
     )
@@ -1779,14 +1701,12 @@ async def _resume_gemini_omni_with_cancel(**kwargs: Any) -> GenerationResult:
         model_name=model,
         trace_id=kwargs.get("trace_id") or "",
         record_id=kwargs.get("record_id"),
+        allow_cancel=False,
+        vendor_dispatched=True,
     )
-
-    async def _cancel() -> None:
-        await api.cancel_interaction(vendor_task_id)
-
     await reg.bind_vendor_task(
         vendor_task_id=vendor_task_id,
-        cancel_remote=_cancel,
+        cancel_remote=None,
         channel_name="gemini-omni",
         ag=ag,
     )
@@ -1811,7 +1731,6 @@ async def _resume_gemini_omni_with_cancel(**kwargs: Any) -> GenerationResult:
 
 async def _resume_gateway_image_with_cancel(**kwargs: Any) -> GenerationResult:
     from .active_tasks import get_active_task_registry
-    from ..channels.registry import channel_registry
 
     model = kwargs["model"]
     vendor_task_id = kwargs["vendor_task_id"]
@@ -1819,38 +1738,17 @@ async def _resume_gateway_image_with_cancel(**kwargs: Any) -> GenerationResult:
     if not channel:
         raise ResumeNotSupportedError("gateway-image resume 必须提供 channel")
 
-    ch: Any | None = None
-    try:
-        for b in channel_registry.bindings_for(model):
-            if b.channel.name == channel:
-                ch = b.channel
-                break
-    except Exception:  # noqa: BLE001
-        ch = None
-
     reg = get_active_task_registry()
     ag = await reg.register(
         model_name=model,
         trace_id=kwargs.get("trace_id") or "",
         record_id=kwargs.get("record_id"),
+        allow_cancel=False,
+        vendor_dispatched=True,
     )
-    cancel_remote = None
-    client: Any | None = None
-    if ch is not None:
-        try:
-            client = _resume_client_from_channel(ch, channel)
-        except ResumeNotSupportedError:
-            client = None
-    if isinstance(client, _HasDeleteTask):
-        resume_client = client
-
-        async def _cancel() -> None:
-            await resume_client.delete_task(vendor_task_id)
-
-        cancel_remote = _cancel
     await reg.bind_vendor_task(
         vendor_task_id=vendor_task_id,
-        cancel_remote=cancel_remote,
+        cancel_remote=None,
         channel_name=channel,
         ag=ag,
     )

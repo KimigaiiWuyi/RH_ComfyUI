@@ -187,11 +187,8 @@ class AIGCGenerationBase(ABC):
     execution_mode: ClassVar[str] = "sync"  # sync / async_poll
 
     # ── 取消能力 ──
-    # supports_cancel:进行中任务可被 cancel_generation 取消(本地 asyncio.Task.cancel)。
-    # 所有经 dispatch() 的模型默认 True;rh_app 等例外覆写 False。
-    supports_cancel: ClassVar[bool] = True
-    # supports_remote_cancel:**已降级为软提示**,目录真实值以通道/供应商为准
-    # (ProviderChannel.supports_remote_cancel)。未知供应商默认 False。
+    # 请求一旦发往上游一律不允许取消;仅排队未发单阶段可按运行时状态取消。
+    supports_cancel: ClassVar[bool] = False
     supports_remote_cancel: ClassVar[bool] = False
 
     # ── 并发:模型级并发上限(0=不限,只受全局闸约束) ──
@@ -507,10 +504,12 @@ class AIGCGenerationBase(ABC):
                         #      上限 = min(Channel_Concurrency, model.max_concurrency)
                         async with channel_slot(binding.channel.name, priority=dispatch_priority):
                             async with channel_slot_for_model(self, binding.channel.name, priority=dispatch_priority):
-                                # 排队仍算未接触厂商；第一次真正执行前才通知宿主收口。
+                                # 排队仍算未接触厂商;第一次真正执行前先锁死取消态再通知宿主收口。
                                 if not vendor_create_notified:
                                     from ..dispatch.vendor_gate import notify_vendor_create_starting
+                                    from ..dispatch.active_tasks import get_active_task_registry
 
+                                    await get_active_task_registry().mark_vendor_dispatched()
                                     await notify_vendor_create_starting()
                                     vendor_create_notified = True
                                 _reset_attempt_vendor_binding()

@@ -32,7 +32,7 @@ def test_node_name_and_schema():
     assert schema["duration"].minimum == -1
     assert schema["duration"].maximum == 30
     assert schema["generate_audio"].default is True
-    assert m.supports_remote_cancel is True
+    assert m.supports_remote_cancel is False
 
 
 def test_point_range_dynamic():

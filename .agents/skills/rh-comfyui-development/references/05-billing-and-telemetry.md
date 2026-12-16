@@ -18,10 +18,7 @@
 
 > **完整交接见 [§二十](./20-cancel-resume-and-wire-audit.md)**。下文为速查摘要。
 
-**取消**:`cancel_generation(trace_id|record_id)` → 可选上游 DELETE →
-`asyncio.Task.cancel` → status=cancelled + 退款。  
-能力:`supports_cancel` / `supports_remote_cancel`;**`rh_app` 永不 remote cancel**,
-`comfyui` 可以(勿与共用 `RH_apikey` 混谈)。
+**取消**:`cancel_generation(trace_id|record_id)` 仅允许取消尚未发往上游（`vendor_dispatched=False` 且无 `vendor_task_id`）的排队中任务 → `asyncio.Task.cancel` → `status=cancelled` + 退款；一旦进入 `execute_on_channel`（`mark_vendor_dispatched`）或已绑定上游任务号即拒绝取消（不杀任务、不调上游 DELETE）。目录 `supports_cancel` / `supports_remote_cancel` 统一为 `False`。
 
 **resume-poll**:`bind_vendor_cancel` 持久化 `vendor_task_id`，并把通道写入进行中行的
 `backend_provider`；宿主重启后 `resume_poll(...)`(不走 dispatch、不二次扣费)。

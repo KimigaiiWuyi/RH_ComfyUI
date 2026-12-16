@@ -63,7 +63,7 @@ class FalChannel(ProviderChannel):
         return mask_api_key(config.api_key())
 
     def supports_remote_cancel(self) -> bool:
-        return True
+        return False
 
     async def invoke(self, *, request: GenerationRequest, **_: object) -> NodeOutput:
         try:

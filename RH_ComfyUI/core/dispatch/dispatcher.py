@@ -288,13 +288,15 @@ async def dispatch(request: GenerationRequest, ctx: DispatchContext) -> Generati
                 "RH 消费行未写入，已中止，未向厂商提交",
                 user_message="任务记录未能保存，未向厂商提交，请稍后重试。",
             )
-        # 登记进行中任务;supports_cancel=False(如 rh_app)时 cancel_generation 会拒绝
+        # 登记进行中任务:尚未发往上游前可取消;已恢复的既有上游任务立刻锁定不可取消
+        already_dispatched = bool(began is not None and began.vendor_task_id)
         active_handle = await active_reg.register(
             model_name=model.name,
             trace_id=trace,
             record_id=record_id,
             user_id=request.user_id or ctx.billing.user_id or "",
-            allow_cancel=bool(model.supports_cancel),
+            allow_cancel=not already_dispatched,
+            vendor_dispatched=already_dispatched,
         )
         if began is not None and began.vendor_task_id:
             output = await _poll_saved_vendor_task(

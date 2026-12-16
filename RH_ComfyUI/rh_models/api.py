@@ -294,32 +294,14 @@ class ModelEntry:
 # ═══════════════════════════════════════════════════════════════════════
 
 
-def _model_node_backend(model_obj: Any) -> str:
-    """读取模型 node.backend(无 node 时为空串)。"""
-    try:
-        node = model_obj.node
-    except AttributeError:
-        return ""
-    if node is None:
-        return ""
-    try:
-        backend = node.backend
-    except AttributeError:
-        return ""
-    return str(backend or "").lower()
-
-
 def channel_supports_cancel(model_obj: Any, ch_name: str) -> bool:
-    """通道级本地取消(cancel_generation)。rh_app 一律 False(只能 resume)。
+    """通道级发单后取消能力(统一收口为 False)。
 
-    未知模型由调用方自行 fail-closed;此处假定 model_obj 已解析成功。
+    请求一旦发往上游均不允许取消;发单前排队阶段的取消由运行时状态控制,
+    不通过静态模型/通道标志放行。保留函数签名供既有调用方兼容。
     """
-    name = str(ch_name or "").strip().lower()
-    if name == "rh_app" or name.startswith("rh_app"):
-        return False
-    if _model_node_backend(model_obj) == "rh_app":
-        return False
-    return bool(model_obj.supports_cancel)
+    del model_obj, ch_name
+    return False
 
 
 def _aggregate_cancel_flags(
@@ -328,29 +310,12 @@ def _aggregate_cancel_flags(
     fallback_cancel: bool,
     fallback_remote: bool,
 ) -> tuple[bool, bool]:
-    """模型顶层 cancel 标志 = 各通道 OR,与 /models 通道明细一致(调用方可只读顶层)。
-
-    无通道时:local 回落 ``fallback_cancel``;remote 回落 ``fallback_remote``
-    (remote 应为供应商级,无通道时通常 False)。多通道时顶层 true 表示
-    「至少一路可 cancel」;精确到通道时调用方应读 ``channels[].supports_*``。
-    """
+    """模型顶层 cancel 标志 = 各通道 OR,与 /models 通道明细一致。"""
     if not channels:
         return fallback_cancel, fallback_remote
     any_cancel = any(bool(c["supports_cancel"]) for c in channels if "supports_cancel" in c)
     any_remote = any(bool(c["supports_remote_cancel"]) for c in channels if "supports_remote_cancel" in c)
     return any_cancel, any_remote
-
-
-def _all_channels_support_cancel(channels: list[dict[str, Any]]) -> bool:
-    """多通道未解析时:仅当每一路都 supports_cancel 才允许顶层取消。"""
-    if not channels:
-        return False
-    flags: list[bool] = []
-    for c in channels:
-        if "supports_cancel" not in c:
-            return False
-        flags.append(bool(c["supports_cancel"]))
-    return bool(flags) and all(flags)
 
 
 def _channel_supports_remote_cancel(
@@ -359,68 +324,12 @@ def _channel_supports_remote_cancel(
     *,
     channel: Any | None = None,
 ) -> bool:
-    """供应商/通道级上游取消能力(**不读模型 ClassVar**)。
+    """供应商/通道级上游取消能力(统一收口为 False)。
 
-    优先 ``ProviderChannel.supports_remote_cancel()``;无实例时按通道名矩阵兜底。
-    未知通道/供应商 → **False**(fail-closed)。
-
-    **必须区分 rh_app 与 comfyui**(即便共用 RH_apikey):
-    - ``rh_app``: RunningHub AI 应用,**无** cancel
-    - ``comfyui`` / Comfy 工作流 ``runninghub``: 有 cancel/interrupt
-    - Seedance ``ark``: DELETE;``runninghub`` Seedance 视频端点无 cancel
+    各上游厂商取消接口均存在运行中拒退或 DELETE 误删已终态记录的风险,
+    发往上游后一律不允许取消。保留签名供既有单测与调用方兼容。
     """
-    from ..core.channels.channel import ProviderChannel
-
-    if isinstance(channel, ProviderChannel):
-        return bool(channel.supports_remote_cancel())
-
-    name = str(ch_name or "").strip().lower()
-    if not name:
-        return False
-
-    backend = _model_node_backend(model_obj)
-    if name == "rh_app" or name.startswith("rh_app") or backend == "rh_app":
-        return False
-
-    if name in ("comfyui", "comfyui-local"):
-        return backend in ("", "comfyui")
-
-    # runninghub 同名:Comfy 工作流可 cancel;Seedance 视频 API 不可
-    if name == "runninghub":
-        return backend == "comfyui"
-
-    if name == "ark":
-        return True
-
-    if name in ("gemini", "gemini-image"):
-        return True
-
-    if name == "dashscope":
-        return True
-
-    if name in ("minimax-h3",):
-        return True
-
-    if name == "fal":
-        return True
-
-    # 外部注入的 gateway_slot 异步视频通道
-    if name.startswith("gateway_slot") and (
-        name.endswith("_seedance")
-        or name.endswith("_happyhorse")
-        or name.endswith("_wan30")
-        or name.endswith("_minimax_h3")
-    ):
-        return True
-
-    # 外部注入的 gateway_slot 异步生图(gpt-image / banana);seedream 同步端 → False
-    if name.startswith("gateway_slot"):
-        if "seedream" in name:
-            return False
-        if "gpt_image" in name or "gemini" in name or "flash_image" in name or "banana" in name:
-            return True
-        return False
-
+    del model_obj, ch_name, channel
     return False
 
 
@@ -577,9 +486,6 @@ async def _build_entry(node) -> ModelEntry:  # noqa: ANN001
                     reason = "后端不可用"
         supports_cancel = False
         supports_remote_cancel = False
-        if node.backend in ("comfyui", "gemini-image"):
-            supports_cancel = True
-            supports_remote_cancel = True
         meta = _ModelRuntimeMeta(
             available=available,
             reason=None if available else reason,

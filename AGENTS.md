@@ -139,7 +139,7 @@ uv run basedpyright
 3. 空 key 冻在 `__init__` → `Illegal header value b'Bearer '`。
 4. 三种 import 前缀必须 `unify_module_identity`。
 5. 消费页 prompt 以最终 wire 为准（`set_wire_*`）。
-6. `rh_app` ≠ `comfyui` 的 `supports_remote_cancel`。
+6. 请求发往上游后一律不允许用户取消（`supports_cancel` / `supports_remote_cancel` 全线 False，仅发单前排队阶段可取消）。
 7. 重启丢异步任务：`vendor_task_id` + `resume_poll`。
 8. 上游只吃 `ratio` 的模型禁止假装暴露 `width`/`height`。
 9. catalog 档位(`frame_mode` / `image_size` / `task_mode` 等)不是 `GenerationRequest` 字段,进 `params`;validate / estimate_cost 从 params 读。新模型不要为每个 enum 加 dataclass 字段。详见 skill §6.6。

@@ -1909,15 +1909,6 @@ class MossImageDef(ImagePipelineModel):
             return self._app_node
         return self.node
 
-    def _align_cancel(self, channel_name: str) -> None:
-        # rh_app 无取消接口,禁止本地打断;切回 comfyui 时恢复。
-        from ...core.dispatch.active_tasks import get_active_task_registry
-
-        ag = get_active_task_registry().current()
-        if ag is None:
-            return
-        ag.allow_cancel = channel_name != "rh_app"
-
     async def execute_on_channel(
         self,
         request: GenerationRequest,
@@ -1925,7 +1916,6 @@ class MossImageDef(ImagePipelineModel):
         *,
         on_progress: ProgressCallback | None = None,
     ) -> NodeOutput:
-        self._align_cancel(binding.channel.name)
         return await binding.channel.invoke(
             request=request,
             node=self._node_for(binding.channel.name),

@@ -45,8 +45,8 @@ Agent 智能选型的数据源(用户没指定模型时):
   常用 re-export:`submit` / `get_point_cost` / `list_models` /
   `resolve_channel_pin` / `cancel_generation` / `resume_poll` /
   `charge_points` / …;
-- `cancel_generation(trace_id=…|record_id=…)`:取消本进程进行中任务
-  (先上游 cancel 再 Task.cancel);详见 [§二十](./20-cancel-resume-and-wire-audit.md);
+- `cancel_generation(trace_id=…|record_id=…)`:仅取消本进程**尚未发往上游**的排队任务
+  (进入 `execute_on_channel` 前由 `mark_vendor_dispatched()` 锁死;已发单后拒绝取消);详见 [§二十](./20-cancel-resume-and-wire-audit.md);
 - `resume_poll(model=…, vendor_task_id=…, …)`:**不走 dispatch**、不二次扣费,
   仅按上游 id 续轮询;供宿主启动恢复;
 - `rh_models/api.py`:`GET /api/RH_ComfyUI/models*` 聚合

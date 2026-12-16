@@ -126,7 +126,7 @@ class DashScopeVideoChannel(ProviderChannel):
         return dashscope_credentials()
 
     def supports_remote_cancel(self) -> bool:
-        return True
+        return False
 
     def credentials(self) -> ProviderCredentials:
         return self._resolve_creds()

@@ -40,7 +40,7 @@ def test_catalog_identity():
     assert m.node.backend == "gemini-omni"
     assert m.node.backend_model == "gemini-omni-1.2-flash"
     assert m.node.requirements == ["gemini_image_apikey"]
-    assert m.supports_remote_cancel is True
+    assert m.supports_remote_cancel is False
 
 
 def test_schema_ports():

@@ -36,8 +36,8 @@ class GeminiOmniChannel(ProviderChannel):
         self._logical_model = logical_model
 
     def supports_remote_cancel(self) -> bool:
-        """background interaction 有官方 cancel 端点。"""
-        return True
+        """发往上游后不允许用户取消。"""
+        return False
 
     async def check_available(self) -> bool:
         if self._logical_model and not is_gemini_model_enabled(self._logical_model):
