@@ -146,6 +146,7 @@ def _b64() -> str:
 
 def test_catalog_matches_console_menus() -> None:
     assert VIDEO_CATALOG == [
+        ("kling-4.5-preview", "Kling 4.5 Preview"),
         ("kling-4.0", "Kling 4.0 & 4.0 Omni"),
         ("kling-4.0-flash", "Kling 4.0 Flash"),
         ("kling-3.0-turbo", "Kling 3.0 Turbo"),
@@ -1163,6 +1164,7 @@ def test_invoke_keeps_validation_and_releases_inflight(monkeypatch: pytest.Monke
 
 def test_models_register_with_menu_names_and_estimates() -> None:
     expected = {
+        "kling-4.5-preview": ("Kling 4.5 Preview", 750),
         "kling-4.0": ("Kling 4.0 & 4.0 Omni", 750),
         "kling-4.0-flash": ("Kling 4.0 Flash", 300),
         "kling-3.0-turbo": ("Kling 3.0 Turbo", 400),

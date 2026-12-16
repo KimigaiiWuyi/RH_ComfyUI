@@ -28,6 +28,36 @@ def _image(model: str, body: dict) -> int | None:
     return actual_points_for_kling_record(task_name=model, request_body=body, extra_params={})
 
 
+def test_v45_preview_plain_draft_and_final():
+    t2v = _video_body(resolution="480p", duration=6, aspect_ratio="adaptive")
+    assert _video("kling-4.5-preview", t2v) == 240  # 0.4 × 6
+    hi = _video_body(resolution="1080p", duration=10, aspect_ratio="16:9")
+    assert _video("kling-4.5-preview", hi) == 1500  # 1.5 × 10
+    final_body: dict[str, object] = {
+        "draft_id": "959936926239691806",
+        "settings": {"resolution": "1080p"},
+        "options": {},
+    }
+    assert (
+        actual_points_for_kling_record(
+            task_name="kling-4.5-preview",
+            request_body=final_body,
+            extra_params={},
+            raw_response={"output_duration": "6"},
+        )
+        == 900
+    )
+    assert (
+        actual_points_for_kling_record(
+            task_name="kling-4.5-preview",
+            request_body=final_body,
+            extra_params={},
+            duration_seconds=8,
+        )
+        == 1200
+    )
+
+
 def test_v40_text_1080p_10s_is_1500():
     """事故单:kling-4.0 1080P 10s 文生 = 15 元 = 1500 积分(旧库记成 210)。"""
     body = _video_body(resolution="1080p", duration=10, aspect_ratio="16:9")

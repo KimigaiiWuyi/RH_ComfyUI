@@ -273,6 +273,64 @@ async def submit_seedance25_final(
     )
 
 
+async def submit_kling45_final(
+    draft_task_id: str,
+    *,
+    channel: str = "",
+    watermark: bool = False,
+    duration: int | None = None,
+    on_progress: Optional[ProgressCallback] = None,
+    bot_id: Optional[str] = None,
+    group_id: Optional[str] = None,
+    user_id: Optional[str] = None,
+    trace_id: Optional[str] = None,
+    strict_create_once: bool = False,
+    dispatch_priority: int = 0,
+) -> GenerationResult:
+    """用 480p 样片 ID 生成 Kling 4.5 Preview 的 1080p 正片。
+
+    这是第二轮,只在用户确认样片之后调用。``draft_task_id`` 为样片结果的
+    ``metadata["draft_id"]``(outputs[].id,也兼容传 ``metadata["vendor_task_id"]``)。
+    必须命中该用户的成功 480p 样片且未超过 14 天有效期。
+    未传 ``channel`` 时从消费记录钉扎,传入则必须与样片通道相同。
+    ``duration`` 只参与本地计价,不会上行。
+    """
+    if not isinstance(dispatch_priority, int) or isinstance(dispatch_priority, bool):
+        raise ValueError("dispatch_priority must be an integer")
+
+    from .utils.backends.kling.draft import KLING45_MODEL, resolve_kling45_final
+
+    planned = await resolve_kling45_final(
+        draft_task_id,
+        channel=channel,
+        duration=duration,
+        user_id=user_id or "",
+    )
+    kwargs: dict[str, object] = {
+        "resolution": "1080p",
+        "draft_task_id": planned.draft_id,
+        "channel": planned.channel,
+        "watermark": watermark,
+    }
+    if planned.duration is not None:
+        kwargs["duration"] = planned.duration
+    if user_id:
+        kwargs["user_id"] = user_id
+    if trace_id:
+        kwargs["trace_id"] = trace_id
+    return await submit(
+        model=KLING45_MODEL,
+        prompt="",
+        task_type="video",
+        on_progress=on_progress,
+        bot_id=bot_id,
+        group_id=group_id,
+        strict_create_once=strict_create_once,
+        dispatch_priority=dispatch_priority,
+        **kwargs,
+    )
+
+
 def settle_model_cost(
     model: str,
     usage: Optional[dict[str, Any]] = None,
@@ -881,6 +939,7 @@ __all__ = [
     "ProgressEvent",
     "ProgressCallback",
     "submit",
+    "submit_kling45_final",
     "submit_seedance25_final",
     "cancel_generation",
     "resume_poll",

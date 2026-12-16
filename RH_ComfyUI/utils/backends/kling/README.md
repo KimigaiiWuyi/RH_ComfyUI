@@ -5,18 +5,27 @@
 
 | 文件 | 职责 |
 |---|---|
-| `catalog.py` | 视频 5 个、图片 4 个模型 id。纯数据 |
+| `catalog.py` | 视频 8 个、图片 4 个模型 id。纯数据 |
 | `config.py` | 控制台键,每次调用现读 |
 | `auth.py` | API Key,或 Access Key + Secret Key 的 JWT |
-| `billing.py` | 官方人民币价 × 14 积分,向上取整 |
+| `billing.py` | 官方人民币原价刊例 × 100 积分,向上取整 |
+| `draft.py` | 4.5 Preview 样片/正片参数读取、14 天有效期校验与通道钉扎 |
 | `payload.py` | 按模型能力选路径并校验 |
-| `parse.py` | `succeeded` / `succeed` 两种终态 |
+| `parse.py` | `succeeded` / `succeed` 两种终态,提取 `outputs[].id` / `expires_at` / `output_duration` |
 | `api.py` | 创建、轮询、下载。POST 前写 wire |
 | `channel.py` | 启用、勾选、并发闸 |
 
-视频菜单对应 `kling-4.0` / `kling-3.0-turbo` / `kling-3.0` / `kling-o1` /
-`kling-2.6` / `kling-2.5-turbo`。`kling-3.0` 在无参考视频、主体和第三张图时
-走文生或图生;否则走 `/omni-video/kling-3.0-omni`。
+视频菜单对应 `kling-4.5-preview` / `kling-4.0` / `kling-4.0-flash` / `kling-3.0-turbo` /
+`kling-3.0` / `kling-o1` / `kling-2.6` / `kling-2.5-turbo`。`kling-3.0` 在无参考视频、
+主体和第三张图时走文生或图生;否则走 `/omni-video/kling-3.0-omni`。
+
+`kling-4.5-preview` 三路分发:纯提示词走 `/text-to-video/kling-4.5-preview`(比例支持
+`adaptive`/`16:9`/`9:16`/`1:1`/`4:3`/`3:4`/`21:9`,默认 `adaptive`);1~2 张图走
+`/image-to-video/kling-4.5-preview`(首帧 + 可选尾帧,不传纵横比);传入 `draft_task_id`
+走 `/draft-to-video/kling-4.5-preview`(固定 `1080p`,不传提示词/素材/时长/比例/`prompt_mode`)。
+时长 3~45 秒,分辨率 `480p`(样片)/`1080p`(正片),提示词按英文 ≤52000 / 非英文 ≤22000 加权计长,
+支持 `prompt_mode` (`director`/`precision`)。480p 样片生成成功后返回 `outputs[].id` 作为
+`draft_id`(14 天有效,也兼容按任务号反查),按原价刊例 480p ¥0.4/s、1080p ¥1.5/s 独立计费。
 
 `kling-4.0` 三路分发:纯提示词走 `/text-to-video/kling-4.0`;只带关键帧图片走
 `/image-to-video/kling-4.0`(首帧/中间帧/尾帧,合计 ≤10 且 ≤ 时长+1,不传纵横比);

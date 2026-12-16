@@ -29,6 +29,7 @@ from ...utils.mappers.seedance_billing import (
 DEFAULT_SEEDANCE_RECONCILE_MODELS: tuple[str, ...] = ("seedance2", "seedance2.5", "seedance2.5_flash")
 
 DEFAULT_KLING_RECONCILE_MODELS: tuple[str, ...] = (
+    "kling-4.5-preview",
     "kling-4.0",
     "kling-4.0-flash",
     "kling-3.0-turbo",
@@ -42,8 +43,8 @@ DEFAULT_KLING_RECONCILE_MODELS: tuple[str, ...] = (
     "kling-image-2.1",
 )
 
-_KLING_VIDEO_MODELS = frozenset(DEFAULT_KLING_RECONCILE_MODELS[:7])
-_KLING_IMAGE_MODELS = frozenset(DEFAULT_KLING_RECONCILE_MODELS[7:])
+_KLING_VIDEO_MODELS = frozenset(DEFAULT_KLING_RECONCILE_MODELS[:8])
+_KLING_IMAGE_MODELS = frozenset(DEFAULT_KLING_RECONCILE_MODELS[8:])
 
 _TOKEN_KEY_RE = re.compile(
     r'"(?:completion_tokens|total_tokens|totalTokens|completionTokens)"\s*:\s*(\d+)',
@@ -266,12 +267,28 @@ def _kling_num(raw: Any, default: float = 0.0) -> float:
     return default
 
 
-def _kling_video_points(model: str, body: dict[str, Any], extra: dict[str, Any]) -> Optional[int]:
+def _kling_video_points(
+    model: str,
+    body: dict[str, Any],
+    extra: dict[str, Any],
+    *,
+    duration_seconds: Any = None,
+    raw_response: Any = None,
+) -> Optional[int]:
     """从落库 wire body 还原可灵视频计费参数。无法解析返回 None。"""
     raw_settings = body.get("settings")
     settings: dict[str, Any] = raw_settings if isinstance(raw_settings, dict) else {}
-    resolution = str(settings.get("resolution") or "720p").strip().lower()
+    default_res = "1080p" if model == "kling-4.5-preview" else "720p"
+    resolution = str(settings.get("resolution") or default_res).strip().lower()
     seconds_f = _kling_num(settings.get("duration"))
+    if seconds_f < 1 and model == "kling-4.5-preview" and "draft_id" in body:
+        # 样片生正片 wire 不带 duration,按厂商回传 output_duration / 本地落库时长回算
+        raw_obj = _parse_json_object(raw_response) or {}
+        seconds_f = _kling_num(raw_obj.get("output_duration"))
+        if seconds_f < 1:
+            seconds_f = _kling_num(extra.get("duration"))
+        if seconds_f < 1:
+            seconds_f = _kling_num(duration_seconds)
     seconds = int(seconds_f)
     if seconds < 1:
         return None
@@ -346,6 +363,8 @@ def actual_points_for_kling_record(
     task_name: str,
     request_body: Any,
     extra_params: Any,
+    duration_seconds: Any = None,
+    raw_response: Any = None,
 ) -> Optional[int]:
     """单条统计行 → 按落库 wire 载荷重算的正确积分;无法换算返回 None。"""
     name = (task_name or "").strip()
@@ -354,7 +373,13 @@ def actual_points_for_kling_record(
         return None
     extra = _parse_json_object(extra_params) or {}
     if name in _KLING_VIDEO_MODELS:
-        return _kling_video_points(name, body, extra)
+        return _kling_video_points(
+            name,
+            body,
+            extra,
+            duration_seconds=duration_seconds,
+            raw_response=raw_response,
+        )
     if name in _KLING_IMAGE_MODELS:
         return _kling_image_points(body)
     return None
@@ -366,6 +391,8 @@ def _row_plan_kling(row: Any) -> Optional[dict[str, Any]]:
         task_name=str(getattr(row, "task_name", "") or ""),
         request_body=getattr(row, "request_body_json", "") or "",
         extra_params=getattr(row, "extra_params_json", "") or "",
+        duration_seconds=getattr(row, "duration_seconds", None),
+        raw_response=getattr(row, "raw_response_json", "") or "",
     )
     if actual is None:
         return None

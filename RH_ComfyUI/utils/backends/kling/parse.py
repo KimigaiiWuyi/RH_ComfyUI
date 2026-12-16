@@ -21,6 +21,9 @@ class KlingPoll:
     message: str
     urls: list[str]
     raw: dict[str, object]
+    output_id: str = ""
+    expires_at: int | None = None
+    output_duration: str = ""
 
 
 def encode_vendor_task(token: str, task_id: str) -> str:
@@ -226,6 +229,71 @@ def _collect_urls(record: dict[str, object]) -> list[str]:
     return urls
 
 
+def _id_str(raw: object) -> str:
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return str(raw)
+    return ""
+
+
+def _int_ms(raw: object) -> int | None:
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw if raw > 0 else None
+    if isinstance(raw, str):
+        text = raw.strip()
+        if text.isdigit():
+            val = int(text)
+            return val if val > 0 else None
+    return None
+
+
+def _duration_str(raw: object) -> str:
+    if isinstance(raw, bool) or raw is None:
+        return ""
+    if isinstance(raw, str):
+        return raw.strip()
+    if isinstance(raw, (int, float)):
+        return str(raw)
+    return ""
+
+
+def _primary_output_meta(record: dict[str, object]) -> tuple[str, int | None, str]:
+    """提取主产物的 (output_id, expires_at_ms, output_duration)。"""
+    output_id = ""
+    expires_at: int | None = None
+    output_duration = ""
+    outputs = _list_value(record, "outputs")
+    if outputs is not None:
+        preferred: dict[str, object] | None = None
+        fallback: dict[str, object] | None = None
+        for item in outputs:
+            obj = _object_dict(item)
+            if obj is None:
+                continue
+            if fallback is None:
+                fallback = obj
+            if "type" in obj and obj["type"] == "video":
+                preferred = obj
+                break
+        chosen = preferred if preferred is not None else fallback
+        if chosen is not None:
+            if "id" in chosen:
+                output_id = _id_str(chosen["id"])
+            if "expires_at" in chosen:
+                expires_at = _int_ms(chosen["expires_at"])
+            if "duration" in chosen:
+                output_duration = _duration_str(chosen["duration"])
+    usage = _object_dict(record["usage"]) if "usage" in record else None
+    if usage is not None and "output_duration" in usage:
+        billed = _duration_str(usage["output_duration"])
+        if billed:
+            output_duration = billed
+    return output_id, expires_at, output_duration
+
+
 def parse_poll(payload: dict[str, object]) -> KlingPoll:
     record = _task_record(payload)
     if record is None:
@@ -242,7 +310,17 @@ def parse_poll(payload: dict[str, object]) -> KlingPoll:
     if status in _FAILED:
         return KlingPoll(done=True, failed=True, message=message or "任务失败", urls=[], raw=payload)
     if status in _SUCCESS:
-        return KlingPoll(done=True, failed=False, message=message, urls=_collect_urls(record), raw=payload)
+        output_id, expires_at, output_duration = _primary_output_meta(record)
+        return KlingPoll(
+            done=True,
+            failed=False,
+            message=message,
+            urls=_collect_urls(record),
+            raw=payload,
+            output_id=output_id,
+            expires_at=expires_at,
+            output_duration=output_duration,
+        )
     return KlingPoll(done=False, failed=False, message=message, urls=[], raw=payload)
 
 

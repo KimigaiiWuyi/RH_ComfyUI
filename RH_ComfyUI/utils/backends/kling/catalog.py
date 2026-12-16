@@ -7,6 +7,7 @@ from __future__ import annotations
 
 # (模型 id, 展示名)
 KLING_VIDEO_MODELS: list[tuple[str, str]] = [
+    ("kling-4.5-preview", "Kling 4.5 Preview"),
     ("kling-4.0", "Kling 4.0 & 4.0 Omni"),
     ("kling-4.0-flash", "Kling 4.0 Flash"),
     ("kling-3.0-turbo", "Kling 3.0 Turbo"),
@@ -49,6 +50,8 @@ SINGAPORE_ENDPOINT = "https://api-singapore.klingai.com"
 VIDEO_RATIOS: list[str] = ["16:9", "9:16", "1:1"]
 # 4.0 文生/Omni 多 21:9;adaptive 仅 Omni 与文生走 Omni 兜底时可用。
 VIDEO_RATIOS_40: list[str] = ["16:9", "9:16", "1:1", "21:9", "adaptive"]
+# 4.5 Preview 文生原生支持 7 档比例(含 adaptive,缺省 adaptive)。
+VIDEO_RATIOS_45: list[str] = ["adaptive", "16:9", "9:16", "1:1", "4:3", "3:4", "21:9"]
 IMAGE_RATIOS: list[str] = ["16:9", "9:16", "1:1", "4:3", "3:4", "3:2", "2:3", "21:9"]
 IMAGE_RATIOS_WITH_AUTO: list[str] = [*IMAGE_RATIOS, "auto"]
 
@@ -69,4 +72,5 @@ __all__ = [
     "SINGAPORE_ENDPOINT",
     "VIDEO_RATIOS",
     "VIDEO_RATIOS_40",
+    "VIDEO_RATIOS_45",
 ]

@@ -81,20 +81,37 @@ async def _do_generate(
         meta = result.metadata if isinstance(result.metadata, dict) else {}
         vendor_id = meta["vendor_task_id"] if "vendor_task_id" in meta else ""
         channel_name = meta["channel"] if "channel" in meta else ""
+        draft_id = meta["draft_id"] if "draft_id" in meta else ""
         if not isinstance(vendor_id, str):
             vendor_id = ""
         if not isinstance(channel_name, str):
             channel_name = ""
-        from ..utils.backends.seedance.draft import seedance_ai_success_text
+        if not isinstance(draft_id, str):
+            draft_id = ""
+        if result.pipeline_used == "kling-4.5-preview":
+            from ..utils.backends.kling.draft import kling45_ai_success_text
 
-        ai_return(
-            seedance_ai_success_text(
-                model_used=result.model_used,
-                params=request.params,
-                vendor_task_id=vendor_id,
-                channel=channel_name,
+            ai_return(
+                kling45_ai_success_text(
+                    model_used=result.model_used,
+                    params=request.params,
+                    draft_id=draft_id,
+                    vendor_task_id=vendor_id,
+                    channel=channel_name,
+                    is_draft_output=bool(draft_id),
+                )
             )
-        )
+        else:
+            from ..utils.backends.seedance.draft import seedance_ai_success_text
+
+            ai_return(
+                seedance_ai_success_text(
+                    model_used=result.model_used,
+                    params=request.params,
+                    vendor_task_id=vendor_id,
+                    channel=channel_name,
+                )
+            )
         return result
     except GenerationError as e:
         await bot.send(f"❌ {e.user_message}")
@@ -270,10 +287,10 @@ async def edit_image(bot: Bot, ev: Event) -> None:
       - 传 ≥2 张图        → 首尾帧生视频(图片1=首帧, 图片2=尾帧)
       - 传图+音/视频参考  → 多模态参考生视频(prompt 中用 "图片1/音频1" 等代号引用素材)
 
-    Seedance 2.5 的样片和成片是两轮,各调用一次本工具,中间等用户确认。
+    Seedance 2.5 / Kling 4.5 Preview 的样片和成片/正片是两轮,各调用一次本工具,中间等用户确认。
     用户只说生成视频时用普通格式,不要加 draft,也不要在样片返回后立刻再调成片。
-    只有用户明确要先看样片/预览时,才用格式4。工具返回 vendor_task_id 后停下来,
-    把样片交给用户。用户在之后的对话里明确同意,才用格式5单独出 1080p 成片。
+    只有用户明确要先看样片/预览时,才用格式4。工具返回任务号/draft_id 后停下来,
+    把样片交给用户。用户在之后的对话里明确同意,才用格式5单独出 1080p 成片/正片。
     成片这一轮不要写提示词,不要再传 image_id / audio_id。
 
     Args:
@@ -281,8 +298,9 @@ async def edit_image(bot: Bot, ev: Event) -> None:
               格式1: "一只猫在草地上追蝴蝶"
               格式2: "wan 一只猫在草地上追蝴蝶"
               格式3 (Seedance 多模态): "图片1为主角,音频1为背景音乐,他在草原上奔跑"
-              格式4 (只要 480p 样片): "seedance2.5 draft 女孩抱着狐狸,镜头缓缓拉远"
+              格式4 (只要 480p 样片): "seedance2.5 draft 女孩抱着狐狸" 或 "kling-4.5-preview draft 女孩抱着狐狸"
               格式5 (用户确认后出成片): "seedance2.5 final cgt-20260923-abcd"
+                     或 "kling-4.5-preview final 959936926239691806"
         image_id: 可选，参考图片的资源ID（img_xxxxxxxx），支持多张。成片轮次不要传。
         audio_id: 可选,多模态参考音频。成片轮次不要传。
     """,
@@ -295,20 +313,26 @@ async def generate_video(bot: Bot, ev: Event) -> None:
 
     model_name, actual_prompt = parse_model_from_prompt(prompt, TaskType.VIDEO)
     actual_prompt, extracted_ratio, extracted_size = extract_aspect_ratio_and_size(actual_prompt)
+    from ..utils.backends.kling.draft import KLING45_MODEL, split_kling45_round
     from ..utils.backends.seedance.draft import split_seedance25_round
 
-    round_name, round_body = split_seedance25_round(model_name, actual_prompt)
+    if (model_name or "").strip() == KLING45_MODEL:
+        round_name, round_body = split_kling45_round(model_name, actual_prompt)
+    else:
+        round_name, round_body = split_seedance25_round(model_name, actual_prompt)
     if round_name == "draft" and not round_body.strip():
-        await bot.send("请在样片后写上视频描述，例如：生视频 seedance2.5 draft 女孩抱着狐狸")
+        example_model = KLING45_MODEL if (model_name or "").strip() == KLING45_MODEL else "seedance2.5"
+        await bot.send(f"请在样片后写上视频描述，例如：生视频 {example_model} draft 女孩抱着狐狸")
         return
     if round_name == "final":
         if ev.image_id or ev.image_id_list or ev.audio_id or ev.audio_id_list:
             await bot.send("出成片时不要再附带图片或音频，上游会复用样片素材。")
             return
+        final_model = KLING45_MODEL if (model_name or "").strip() == KLING45_MODEL else "seedance2.5"
         request = GenerationRequest(
             task_type=TaskType.VIDEO,
             prompt="",
-            model="seedance2.5",
+            model=final_model,
             resolution="1080p",
             params={"draft_task_id": round_body},
         )
@@ -362,14 +386,23 @@ async def generate_video(bot: Bot, ev: Event) -> None:
         return
 
     if round_name == "draft":
-        from ..utils.backends.seedance.draft import seedance_draft_user_text
-
         meta = result.metadata if isinstance(result.metadata, dict) else {}
-        vendor_id = meta["vendor_task_id"] if "vendor_task_id" in meta else ""
-        if not isinstance(vendor_id, str) or not vendor_id.strip():
-            task_fallback = meta["task_id"] if "task_id" in meta else ""
-            vendor_id = task_fallback if isinstance(task_fallback, str) else ""
-        await bot.send(seedance_draft_user_text(vendor_id))
+        if result.pipeline_used == KLING45_MODEL:
+            from ..utils.backends.kling.draft import kling45_draft_user_text
+
+            draft_id = meta["draft_id"] if "draft_id" in meta else ""
+            if not isinstance(draft_id, str) or not draft_id.strip():
+                vendor_fallback = meta["vendor_task_id"] if "vendor_task_id" in meta else ""
+                draft_id = vendor_fallback if isinstance(vendor_fallback, str) else ""
+            await bot.send(kling45_draft_user_text(draft_id))
+        else:
+            from ..utils.backends.seedance.draft import seedance_draft_user_text
+
+            vendor_id = meta["vendor_task_id"] if "vendor_task_id" in meta else ""
+            if not isinstance(vendor_id, str) or not vendor_id.strip():
+                task_fallback = meta["task_id"] if "task_id" in meta else ""
+                vendor_id = task_fallback if isinstance(task_fallback, str) else ""
+            await bot.send(seedance_draft_user_text(vendor_id))
     else:
         await bot.send("✅ 视频生成完成！")
     await bot.send(MessageSegment.video(result.data))

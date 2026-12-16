@@ -1,0 +1,531 @@
+"""Kling 4.5 Preview: 文生 / 首尾帧图生 / 480p 样片与 1080p 样片生正片(全离线)。"""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime, timezone, timedelta
+
+import pytest
+
+from RH_ComfyUI.core import ValidationError
+from RH_ComfyUI.utils.core.types import (
+    MediaRef,
+    NodeOutput,
+    ContentItem,
+    ContentItemType,
+    video_ref,
+    draft_task_item,
+)
+from RH_ComfyUI.models.video.kling import Kling45PreviewVideo
+from RH_ComfyUI.utils.core.request import TaskType, GenerationRequest
+from RH_ComfyUI.utils.backends.kling import config
+from RH_ComfyUI.utils.database.models import KlingDraftOrigin, RHComfyuiTaskRecord
+from RH_ComfyUI.utils.backends.kling.api import KlingAPI
+from RH_ComfyUI.utils.backends.kling.draft import (
+    KLING45_MODEL,
+    split_kling45_round,
+    resolve_kling45_final,
+    kling45_ai_success_text,
+    kling45_draft_user_text,
+    prepare_kling45_final_request,
+)
+from RH_ComfyUI.utils.backends.kling.parse import parse_poll
+from RH_ComfyUI.utils.backends.kling.billing import cny_to_points
+from RH_ComfyUI.utils.backends.kling.catalog import DEFAULT_ENDPOINT, KLING_MODEL_NAMES
+from RH_ComfyUI.utils.backends.kling.payload import prepare
+
+_PNG = b"\x89PNG-kling45"
+
+
+def _req(
+    prompt: str = "特写：一滴水从叶尖落下",
+    *,
+    images: list[bytes] | None = None,
+    duration: int = 5,
+    resolution: str | None = None,
+    ratio: str | None = None,
+    watermark: bool = False,
+    channel: str | None = None,
+    video_refs: list[MediaRef] | None = None,
+    ordered_content: list[ContentItem] | None = None,
+    params: dict[str, object] | None = None,
+) -> GenerationRequest:
+    return GenerationRequest(
+        task_type=TaskType.VIDEO,
+        model=KLING45_MODEL,
+        prompt=prompt,
+        images=list(images or []),
+        duration=duration,
+        resolution=resolution,
+        ratio=ratio,
+        watermark=watermark,
+        channel=channel,
+        video_refs=list(video_refs or []),
+        ordered_content=list(ordered_content or []),
+        params=dict(params or {}),
+    )
+
+
+def _obj(value: object) -> dict[str, object]:
+    assert isinstance(value, dict)
+    out: dict[str, object] = {}
+    for k, v in value.items():
+        assert isinstance(k, str)
+        out[k] = v
+    return out
+
+
+def _items(value: object) -> list[dict[str, object]]:
+    assert isinstance(value, list)
+    return [_obj(item) for item in value]
+
+
+def test_kling45_schema_exposes_draft_and_prompt_mode() -> None:
+    model = Kling45PreviewVideo()
+    node = model.node_def()
+    assert node.name == "kling-4.5-preview"
+    assert node.display_name == "Kling 4.5 Preview"
+    assert node.inputs["prompt"].required is False
+    assert node.inputs["images"].max_items == 2
+    assert "video_refs" not in node.inputs
+    assert node.inputs["resolution"].values == ["1080p", "480p"]
+    assert node.inputs["ratio"].default == "adaptive"
+    assert node.inputs["ratio"].values == ["adaptive", "16:9", "9:16", "1:1", "4:3", "3:4", "21:9"]
+    assert node.inputs["duration"].minimum == 3
+    assert node.inputs["duration"].maximum == 45
+    assert node.inputs["prompt_mode"].values == ["director", "precision"]
+    assert "draft" in node.inputs
+    assert "draft_task_id" in node.inputs
+    assert model.point_range() == (120, 6750)
+
+
+def test_kling45_t2v_i2v_and_prompt_limits() -> None:
+    t2v = prepare(KLING45_MODEL, _req(duration=45, resolution="1080p"))
+    assert t2v.path == "/text-to-video/kling-4.5-preview"
+    assert t2v.is_draft is False
+    settings = _obj(t2v.body["settings"])
+    assert settings == {"resolution": "1080p", "aspect_ratio": "adaptive", "duration": 45}
+    assert cny_to_points(t2v.yuan) == 6750
+
+    t2v_pm = prepare(
+        KLING45_MODEL,
+        _req(ratio="21:9", resolution="480p", duration=6, params={"prompt_mode": "precision"}),
+    )
+    assert t2v_pm.is_draft is True
+    assert _obj(t2v_pm.body["settings"]) == {
+        "resolution": "480p",
+        "aspect_ratio": "21:9",
+        "duration": 6,
+        "prompt_mode": "precision",
+    }
+    assert cny_to_points(t2v_pm.yuan) == 240
+
+    i2v = prepare(
+        KLING45_MODEL,
+        _req("以 [@参考图片1] 为起点过渡到 [@参考图片2]", images=[_PNG, _PNG], resolution="480p", duration=10),
+    )
+    assert i2v.path == "/image-to-video/kling-4.5-preview"
+    assert i2v.is_draft is True
+    assert "aspect_ratio" not in _obj(i2v.body["settings"])
+    contents = _items(i2v.body["contents"])
+    assert [c["type"] for c in contents] == ["prompt", "first_frame", "last_frame"]
+    assert contents[0]["text"] == "以 @image_1 为起点过渡到 @image_2"
+    assert contents[1]["id"] == "image_1"
+    assert contents[2]["id"] == "image_2"
+
+    # 52000 英文合法,52001 拒绝;22000 中文合法,22001 拒绝
+    assert prepare(KLING45_MODEL, _req("a" * 52000)).path == "/text-to-video/kling-4.5-preview"
+    with pytest.raises(ValidationError, match="52000"):
+        prepare(KLING45_MODEL, _req("a" * 52001))
+    assert prepare(KLING45_MODEL, _req("猫" * 22000)).path == "/text-to-video/kling-4.5-preview"
+    with pytest.raises(ValidationError, match="22000"):
+        prepare(KLING45_MODEL, _req("猫" * 22001))
+
+    # 不支持的输入全部拒绝
+    with pytest.raises(ValidationError, match="最多 2 张"):
+        prepare(KLING45_MODEL, _req(images=[_PNG, _PNG, _PNG]))
+    with pytest.raises(ValidationError, match="参考视频"):
+        prepare(KLING45_MODEL, _req(video_refs=[video_ref(url="https://cdn.example/a.mp4")]))
+    with pytest.raises(ValidationError, match="主体"):
+        prepare(KLING45_MODEL, _req(params={"element_id": "1"}))
+    with pytest.raises(ValidationError, match="音色"):
+        prepare(KLING45_MODEL, _req(params={"voice_id": "v1"}))
+    with pytest.raises(ValidationError, match="分辨率"):
+        prepare(KLING45_MODEL, _req(resolution="720p"))
+    with pytest.raises(ValidationError, match="时长"):
+        prepare(KLING45_MODEL, _req(duration=46))
+    with pytest.raises(ValidationError, match="prompt_mode"):
+        prepare(KLING45_MODEL, _req(params={"prompt_mode": "unknown"}))
+
+
+def test_kling45_draft_flag_forces_480p_and_omits_wire_draft_field() -> None:
+    model = Kling45PreviewVideo()
+    req = _req("样片测试", resolution="1080p", duration=6, params={"draft": True})
+    model.validate(req)
+    assert req.resolution == "480p"
+    assert req.params["resolution"] == "480p"
+    assert model.estimate_cost(req) == 240
+    sub = prepare(KLING45_MODEL, req)
+    assert sub.is_draft is True
+    assert _obj(sub.body["settings"])["resolution"] == "480p"
+    assert "draft" not in sub.body
+
+
+def test_kling45_draft_to_video_payload_and_validation() -> None:
+    model = Kling45PreviewVideo()
+    ok = _req(
+        "",
+        resolution="480p",
+        duration=6,
+        channel="kling",
+        watermark=True,
+        params={"draft_task_id": "959936926239691806"},
+    )
+    model.validate(ok)
+    assert ok.resolution == "1080p"
+    assert ok.params["resolution"] == "1080p"
+    assert model.estimate_cost(ok) == 900
+
+    sub = prepare(KLING45_MODEL, ok)
+    assert sub.path == "/draft-to-video/kling-4.5-preview"
+    assert sub.is_draft is False
+    assert sub.body == {
+        "draft_id": "959936926239691806",
+        "settings": {"resolution": "1080p"},
+        "options": {"watermark_info": {"enabled": True}},
+    }
+
+    # ordered_content 传 draft_task_item 同样生效
+    ordered = _req(
+        "",
+        resolution="480p",
+        duration=5,
+        channel="kling",
+        ordered_content=[draft_task_item("959936926239691806")],
+    )
+    model.validate(ordered)
+    assert ordered.resolution == "1080p"
+    assert ordered.params["draft_task_id"] == "959936926239691806"
+    assert prepare(KLING45_MODEL, ordered).body["draft_id"] == "959936926239691806"
+
+    # 拒绝复用字段与非法组合
+    with pytest.raises(ValidationError, match="提示词"):
+        model.validate(_req("不要再传", channel="kling", params={"draft_task_id": "959936926239691806"}))
+    with pytest.raises(ValidationError, match="参考素材"):
+        model.validate(_req("", images=[_PNG], channel="kling", params={"draft_task_id": "959936926239691806"}))
+    with pytest.raises(ValidationError, match="宽高比"):
+        model.validate(_req("", ratio="16:9", channel="kling", params={"draft_task_id": "959936926239691806"}))
+    with pytest.raises(ValidationError, match="宽高比"):
+        model.validate(_req("", channel="kling", params={"draft_task_id": "959936926239691806", "ratio": "9:16"}))
+    with pytest.raises(ValidationError, match="prompt_mode"):
+        model.validate(
+            _req("", channel="kling", params={"draft_task_id": "959936926239691806", "prompt_mode": "precision"})
+        )
+    with pytest.raises(ValidationError, match="通道"):
+        model.validate(_req("", params={"draft_task_id": "959936926239691806"}))
+    with pytest.raises(ValidationError, match="样片和正片"):
+        model.validate(_req("", channel="kling", params={"draft": True, "draft_task_id": "959936926239691806"}))
+    with pytest.raises(ValidationError, match="无效"):
+        model.validate(_req("", channel="kling", params={"draft_task_id": "bad id!"}))
+
+
+def test_kling45_parse_and_api_extract_draft_metadata(monkeypatch: pytest.MonkeyPatch) -> None:
+    payload: dict[str, object] = {
+        "code": 0,
+        "data": [
+            {
+                "id": "893605946402811985",
+                "status": "succeeded",
+                "outputs": [
+                    {
+                        "type": "video",
+                        "id": "959936926239691806",
+                        "url": "https://cdn.example/draft.mp4",
+                        "duration": "6",
+                        "expires_at": 1796781696000,
+                    }
+                ],
+                "usage": {"input_duration": "0", "output_duration": "6"},
+            }
+        ],
+    }
+    polled = parse_poll(payload)
+    assert polled.done is True and polled.failed is False
+    assert polled.output_id == "959936926239691806"
+    assert polled.expires_at == 1796781696000
+    assert polled.output_duration == "6"
+
+    cfg_data: dict[str, object] = {
+        "Kling_Enable": True,
+        "Kling_API_Key": "kling-key-123456",
+        "Kling_Access_Key": "",
+        "Kling_Secret_Key": "",
+        "Kling_Endpoint": DEFAULT_ENDPOINT,
+        "Kling_Max_Concurrency": "2",
+        "Kling_Enabled_Models": list(KLING_MODEL_NAMES),
+    }
+    monkeypatch.setattr(config, "_cfg", lambda k: cfg_data[k])
+
+    class _Resp:
+        def __init__(self, data: dict[str, object]) -> None:
+            self.status_code = 200
+            self._data = data
+
+        def json(self) -> dict[str, object]:
+            return self._data
+
+    class _Client:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            return None
+
+        async def __aenter__(self) -> _Client:
+            return self
+
+        async def __aexit__(self, *_args: object) -> bool:
+            return False
+
+        async def request(self, method: str, url: str, **_kwargs: object) -> _Resp:
+            if method == "POST":
+                assert url == f"{DEFAULT_ENDPOINT}/text-to-video/kling-4.5-preview"
+                return _Resp({"code": 0, "data": {"id": "893605946402811985", "status": "submitted"}})
+            return _Resp(payload)
+
+    async def _download(_url: str, **_kwargs: object) -> bytes:
+        return b"draft-mp4"
+
+    monkeypatch.setattr("RH_ComfyUI.utils.backends.kling.api.RetryingAsyncClient", _Client)
+    monkeypatch.setattr("RH_ComfyUI.utils.backends.kling.api.download_with_network_retry", _download)
+
+    sub = prepare(KLING45_MODEL, _req("样片", duration=6, params={"draft": True}))
+    out: NodeOutput = asyncio.run(KlingAPI().run(sub, model_name=KLING45_MODEL))
+    assert out.metadata["vendor_task_id"] == "v:893605946402811985"
+    assert out.metadata["output_id"] == "959936926239691806"
+    assert out.metadata["draft_id"] == "959936926239691806"
+    assert out.metadata["draft_expires_at"] == 1796781696000
+    assert out.raw["output_id"] == "959936926239691806"
+    assert out.usage["output_duration"] == "6"
+
+    # settle_cost 按 output_duration 实扣
+    model = Kling45PreviewVideo()
+    assert (
+        model.settle_cost(_req("", channel="kling", params={"draft_task_id": "959936926239691806"}), out.usage) == 900
+    )
+    assert model.settle_cost(_req("样片", params={"draft": True}), out.usage) == 240
+    assert model.settle_cost(_req("样片"), {}) is None
+
+
+def test_kling45_resolve_and_prepare_final_checks_origin(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = datetime.now(timezone.utc)
+    future_ms = int((now + timedelta(days=10)).timestamp() * 1000)
+    expired_ms = int((now - timedelta(hours=1)).timestamp() * 1000)
+    origin_ok = KlingDraftOrigin(
+        channel="kling",
+        status="ok",
+        created_at=now - timedelta(hours=1),
+        duration_seconds=5,
+        output_duration=6,
+        resolution="480p",
+        user_id="u1",
+        draft_output_id="959936926239691806",
+        draft_expires_at=future_ms,
+    )
+
+    async def _find_ok(_raw_id: str) -> KlingDraftOrigin | None:
+        return origin_ok
+
+    monkeypatch.setattr(RHComfyuiTaskRecord, "find_kling_draft_origin", classmethod(lambda cls, rid: _find_ok(rid)))
+
+    # 传任务号也能还原出真实 outputs[].id 并钉扎通道与时长
+    req = _req(
+        "",
+        resolution="480p",
+        duration=5,
+        ordered_content=[draft_task_item("v:893605946402811985")],
+    )
+    asyncio.run(prepare_kling45_final_request(req, user_id="u1"))
+    assert req.channel == "kling"
+    assert req.resolution == "1080p"
+    assert req.duration == 6
+    assert req.params["draft_task_id"] == "959936926239691806"
+    assert req.ordered_content[0].type == ContentItemType.DRAFT_TASK
+    assert req.ordered_content[0].draft_task_id == "959936926239691806"
+
+    # 通道不符拒绝
+    with pytest.raises(ValidationError, match="通道"):
+        asyncio.run(resolve_kling45_final("959936926239691806", channel="other_kling", user_id="u1"))
+    # 他人任务拒绝
+    with pytest.raises(ValidationError, match="所属用户"):
+        asyncio.run(resolve_kling45_final("959936926239691806", user_id="u2"))
+
+    # 非 480p 拒绝
+    not_480 = origin_ok._replace(resolution="1080p")
+    monkeypatch.setattr(
+        RHComfyuiTaskRecord,
+        "find_kling_draft_origin",
+        classmethod(lambda cls, rid: asyncio.sleep(0, result=not_480)),
+    )
+    with pytest.raises(ValidationError, match="480p"):
+        asyncio.run(resolve_kling45_final("959936926239691806", user_id="u1"))
+
+    # expires_at 已过期拒绝
+    expired = origin_ok._replace(draft_expires_at=expired_ms)
+    monkeypatch.setattr(
+        RHComfyuiTaskRecord,
+        "find_kling_draft_origin",
+        classmethod(lambda cls, rid: asyncio.sleep(0, result=expired)),
+    )
+    with pytest.raises(ValidationError, match="过期"):
+        asyncio.run(resolve_kling45_final("959936926239691806", user_id="u1"))
+
+    # 无 expires_at 且超过 14 天拒绝
+    old_origin = origin_ok._replace(draft_expires_at=None, created_at=now - timedelta(days=15))
+    monkeypatch.setattr(
+        RHComfyuiTaskRecord,
+        "find_kling_draft_origin",
+        classmethod(lambda cls, rid: asyncio.sleep(0, result=old_origin)),
+    )
+    with pytest.raises(ValidationError, match="14 天"):
+        asyncio.run(resolve_kling45_final("959936926239691806", user_id="u1"))
+
+    # 缺少 output_id 拒绝
+    no_oid = origin_ok._replace(draft_output_id="")
+    monkeypatch.setattr(
+        RHComfyuiTaskRecord,
+        "find_kling_draft_origin",
+        classmethod(lambda cls, rid: asyncio.sleep(0, result=no_oid)),
+    )
+    with pytest.raises(ValidationError, match="draft_id"):
+        asyncio.run(resolve_kling45_final("v:893605946402811985", user_id="u1"))
+
+
+def test_kling45_round_helpers_and_submit_api() -> None:
+    from RH_ComfyUI.api import submit_kling45_final
+
+    assert split_kling45_round(KLING45_MODEL, "女孩抱着狐狸") == ("normal", "女孩抱着狐狸")
+    assert split_kling45_round(KLING45_MODEL, "draft 女孩抱着狐狸") == ("draft", "女孩抱着狐狸")
+    assert split_kling45_round(KLING45_MODEL, "样片 女孩抱着狐狸") == ("draft", "女孩抱着狐狸")
+    assert split_kling45_round(KLING45_MODEL, "final 959936926239691806") == ("final", "959936926239691806")
+    assert split_kling45_round(KLING45_MODEL, "正片 v:893605946402811985") == ("final", "v:893605946402811985")
+    assert split_kling45_round(KLING45_MODEL, "正片要电影感") == ("normal", "正片要电影感")
+    assert split_kling45_round("kling-4.0", "draft 猫") == ("normal", "draft 猫")
+
+    user_msg = kling45_draft_user_text("959936926239691806")
+    assert "kling-4.5-preview final 959936926239691806" in user_msg
+
+    ai_draft = kling45_ai_success_text(
+        model_used="Kling 4.5 Preview",
+        params={"draft": True},
+        draft_id="959936926239691806",
+        vendor_task_id="v:893605946402811985",
+        channel="kling",
+        is_draft_output=True,
+    )
+    assert "draft_id: 959936926239691806" in ai_draft
+    assert "不要再调用生视频" in ai_draft
+    assert "kling-4.5-preview final 959936926239691806" in ai_draft
+
+    ai_final = kling45_ai_success_text(
+        model_used="Kling 4.5 Preview",
+        params={"draft_task_id": "959936926239691806"},
+        draft_id="",
+        vendor_task_id="v:final-1",
+        channel="kling",
+    )
+    assert ai_final.startswith("正片已生成")
+
+    with pytest.raises(ValidationError, match="样片 ID"):
+        asyncio.run(submit_kling45_final("   "))
+    with pytest.raises(ValidationError, match="无效"):
+        asyncio.run(submit_kling45_final("bad id"))
+
+
+def test_kling45_estimate_endpoint() -> None:
+    from RH_ComfyUI.models import discover_builtin_models
+    from RH_ComfyUI.rh_models.api import estimate_model_points
+    from RH_ComfyUI.utils.backends import init_backends
+    from RH_ComfyUI.core.routing.registry import model_registry
+
+    init_backends()
+    discover_builtin_models()
+    try:
+        r_draft = asyncio.run(estimate_model_points(KLING45_MODEL, resolution="480p", duration=6))
+        r_final = asyncio.run(estimate_model_points(KLING45_MODEL, resolution="1080p", duration=6))
+        assert r_draft["point_cost"] == 240
+        assert r_final["point_cost"] == 900
+        assert r_draft["point_range"] == {"min": 120, "max": 6750}
+    finally:
+        model_registry.clear()
+
+
+def test_find_kling_draft_origin_against_real_sqlite(monkeypatch: pytest.MonkeyPatch) -> None:
+    """实测 SQLite 建表 + 落库 + find_kling_draft_origin 与 resolve_kling45_final 端到端反查。"""
+    import json
+
+    from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+
+    from gsuid_core.utils.database import base_models
+
+    async def _go() -> None:
+        engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+        async with engine.begin() as conn:
+            await conn.run_sync(RHComfyuiTaskRecord.metadata.create_all)
+        maker = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+        monkeypatch.setattr(base_models, "async_maker", maker)
+        monkeypatch.setattr(base_models, "read_async_maker", maker, raising=False)
+
+        now = datetime.now(timezone.utc)
+        expires_ms = int((now + timedelta(days=14)).timestamp() * 1000)
+        async with maker() as session:
+            session.add(
+                RHComfyuiTaskRecord(
+                    user_id="user-42",
+                    task_type="video",
+                    task_name="kling-4.5-preview",
+                    backend="kling",
+                    backend_provider="kling",
+                    resolution="480p",
+                    duration_seconds=5,
+                    status="ok",
+                    created_at=now,
+                    extra_params_json=json.dumps(
+                        {"vendor_task_id": "v:893605946402811985", "vendor_channel": "kling", "draft": True}
+                    ),
+                    raw_response_json=json.dumps(
+                        {
+                            "task_id": "893605946402811985",
+                            "output_id": "959936926239691806",
+                            "draft_expires_at": expires_ms,
+                            "output_duration": "6",
+                        }
+                    ),
+                )
+            )
+            await session.commit()
+
+        by_draft_id = await RHComfyuiTaskRecord.find_kling_draft_origin("959936926239691806")
+        assert by_draft_id is not None
+        assert by_draft_id.draft_output_id == "959936926239691806"
+        assert by_draft_id.channel == "kling"
+        assert by_draft_id.resolution == "480p"
+        assert by_draft_id.output_duration == 6
+        assert by_draft_id.draft_expires_at == expires_ms
+        assert by_draft_id.user_id == "user-42"
+
+        by_encoded = await RHComfyuiTaskRecord.find_kling_draft_origin("v:893605946402811985")
+        assert by_encoded is not None and by_encoded.draft_output_id == "959936926239691806"
+
+        by_bare = await RHComfyuiTaskRecord.find_kling_draft_origin("893605946402811985")
+        assert by_bare is not None and by_bare.draft_output_id == "959936926239691806"
+
+        # 前缀碰撞不能误命中
+        assert await RHComfyuiTaskRecord.find_kling_draft_origin("959936") is None
+
+        # 端到端 resolve_kling45_final（传任务号还原真实 draft_id、钉扎通道与 6s 时长）
+        planned = await resolve_kling45_final("v:893605946402811985", user_id="user-42")
+        assert planned.draft_id == "959936926239691806"
+        assert planned.channel == "kling"
+        assert planned.duration == 6
+
+        await engine.dispose()
+
+    asyncio.run(_go())

@@ -4,6 +4,7 @@
 平台口径 1 积分 = 1 分钱:1 元 = 100 积分,向上取整,最少 1。
 
 视频单价(元/秒):
+- 4.5 Preview 按原价刊例计(限时特惠 0.3/1.2 随时结束):480p(样片) 0.4 / 1080p(含样片生正片) 1.5
 - 4.0 无输入视频:720p 1.0 / 1080p 1.5
 - 4.0 有输入视频:720p 0.6 / 1080p 0.9,输入>输出按(输入+输出)秒,否则按输出×2 秒
 - 4.0 Flash 只有 720p:无输入视频 0.6,有输入视频 0.4(口径同上)
@@ -36,6 +37,7 @@ _O1_PLAIN = {"720p": Decimal("0.6"), "1080p": Decimal("0.8")}
 _O1_REF = {"720p": Decimal("0.9"), "1080p": Decimal("1.2")}
 _SILENT_26 = {"720p": Decimal("0.3"), "1080p": Decimal("0.5")}
 _TURBO = {"720p": Decimal("0.8"), "1080p": Decimal("1.0")}
+_V45_PLAIN = {"480p": Decimal("0.4"), "1080p": Decimal("1.5")}
 _V40_PLAIN = {"720p": Decimal("1.0"), "1080p": Decimal("1.5")}
 _V40_REF = {"720p": Decimal("0.6"), "1080p": Decimal("0.9")}
 _F40_PLAIN = {"720p": Decimal("0.6")}
@@ -71,6 +73,8 @@ def video_yuan(
     """
     if seconds < 1:
         raise ValueError("时长至少 1 秒")
+    if model == "kling-4.5-preview":
+        return _rate(_V45_PLAIN, resolution) * Decimal(seconds)
     if model == "kling-4.0":
         if not ref_video:
             return _rate(_V40_PLAIN, resolution) * Decimal(seconds)
@@ -137,7 +141,10 @@ def image_yuan(
 
 
 def video_point_bounds(model: str) -> tuple[int, int]:
-    if model == "kling-4.0":
+    if model == "kling-4.5-preview":
+        low = video_yuan(model, resolution="480p", seconds=3, sound="", ref_video=False)
+        high = video_yuan(model, resolution="1080p", seconds=45, sound="", ref_video=False)
+    elif model == "kling-4.0":
         low = video_yuan(model, resolution="720p", seconds=3, sound="", ref_video=False)
         high = video_yuan(
             model,

@@ -76,12 +76,25 @@ class KlingAPI(PollingChannelMixin):
             channel_name=self._channel,
         )
         final = await self.poll_until_done(encoded, self.poll_once)
-        return await self._to_output(final, encoded=encoded, task_id=task_id, model_name=model_name, kind=submit.kind)
+        return await self._to_output(
+            final,
+            encoded=encoded,
+            task_id=task_id,
+            model_name=model_name,
+            kind=submit.kind,
+            is_draft=submit.is_draft,
+        )
 
     async def resume(self, encoded: str, *, model_name: str, kind: str) -> NodeOutput:
         final = await self.poll_until_done(encoded, self.poll_once)
         task_id = decode_vendor_task(encoded)[1]
-        return await self._to_output(final, encoded=encoded, task_id=task_id, model_name=model_name, kind=kind)
+        return await self._to_output(
+            final,
+            encoded=encoded,
+            task_id=task_id,
+            model_name=model_name,
+            kind=kind,
+        )
 
     async def poll_once(self, encoded: str) -> tuple[bool, KlingPoll]:
         token, task_id = decode_vendor_task(encoded)
@@ -103,6 +116,7 @@ class KlingAPI(PollingChannelMixin):
         task_id: str,
         model_name: str,
         kind: str,
+        is_draft: bool = False,
     ) -> NodeOutput:
         if not isinstance(final, KlingPoll):
             raise ChannelError(
@@ -136,14 +150,32 @@ class KlingAPI(PollingChannelMixin):
         primary = final.urls[0]
         data = await download_with_network_retry(primary, label=f"{self._channel} result")
         mime = "video/mp4" if kind == "video" else _image_mime(primary)
+        usage: dict[str, object] = {"task_id": task_id, "provider": self._channel, "model": model_name}
+        raw_out: dict[str, object] = {"task_id": task_id, "urls": list(final.urls)}
+        metadata: dict[str, object] = {
+            "task_id": encoded,
+            "vendor_task_id": encoded,
+            "result_urls": list(final.urls),
+        }
+        if final.output_id:
+            raw_out["output_id"] = final.output_id
+            metadata["output_id"] = final.output_id
+            if is_draft or final.expires_at is not None:
+                metadata["draft_id"] = final.output_id
+        if final.expires_at is not None:
+            raw_out["draft_expires_at"] = final.expires_at
+            metadata["draft_expires_at"] = final.expires_at
+        if final.output_duration:
+            usage["output_duration"] = final.output_duration
+            raw_out["output_duration"] = final.output_duration
         return NodeOutput(
             status="ok",
             output_type=kind,
             data=data,
             mime_type=mime,
-            usage={"task_id": task_id, "provider": self._channel, "model": model_name},
-            raw={"task_id": task_id, "urls": list(final.urls)},
-            metadata={"task_id": encoded, "result_urls": list(final.urls)},
+            usage=usage,
+            raw=raw_out,
+            metadata=metadata,
         )
 
     async def _exchange(

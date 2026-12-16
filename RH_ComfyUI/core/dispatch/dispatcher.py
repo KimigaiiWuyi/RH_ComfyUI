@@ -183,9 +183,11 @@ async def dispatch(request: GenerationRequest, ctx: DispatchContext) -> Generati
     request_body = mask_body(request)
     # 成片在校验前钉扎样片通道和计价时长,命令与 submit 走同一处
     caller = (request.user_id or ctx.billing.user_id or "").strip()
+    from ...utils.backends.kling.draft import prepare_kling45_final_request
     from ...utils.backends.seedance.draft import prepare_seedance25_final_request
 
     await prepare_seedance25_final_request(request, user_id=caller)
+    await prepare_kling45_final_request(request, user_id=caller)
 
     # 1. 路由(内部含 supports() 匹配与可用性过滤)
     model = await route(request)

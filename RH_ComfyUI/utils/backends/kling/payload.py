@@ -12,11 +12,18 @@ import base64
 from decimal import Decimal
 from dataclasses import dataclass
 
+from .draft import (
+    is_kling_draft_flag,
+    is_valid_kling_draft_id,
+    kling_draft_id_from_request,
+    ordered_content_is_kling_draft_only,
+)
 from .billing import image_yuan, video_yuan
 from .catalog import (
     POLL_TASKS,
     IMAGE_RATIOS,
     POLL_IMAGE_OMNI,
+    VIDEO_RATIOS_45,
     POLL_IMAGE_MULTI,
     POLL_IMAGE_EXPAND,
     KLING_IMAGE_MODELS,
@@ -41,6 +48,8 @@ _TITLES = dict(KLING_VIDEO_MODELS + KLING_IMAGE_MODELS)
 _VIDEO_RATIO_SET = {"16:9", "9:16", "1:1"}
 _VIDEO_RATIO_40_SET = {"16:9", "9:16", "1:1", "21:9"}
 _VIDEO_RATIO_40_OMNI = {*_VIDEO_RATIO_40_SET, "adaptive"}
+_VIDEO_RATIO_45_SET = set(VIDEO_RATIOS_45)
+_PROMPT_MODE_45_SET = {"director", "precision"}
 _IMAGE_RATIO_SET = set(IMAGE_RATIOS)
 _IMAGE_RATIO_AUTO = set(IMAGE_RATIOS_WITH_AUTO)
 
@@ -55,6 +64,7 @@ class KlingSubmit:
     kind: str
     prompt: str
     yuan: Decimal
+    is_draft: bool = False
 
 
 def prepare(model_name: str, request: GenerationRequest, *, for_estimate: bool = False) -> KlingSubmit:
@@ -362,8 +372,17 @@ def _submit(
     kind: str,
     prompt: str,
     yuan: Decimal,
+    is_draft: bool = False,
 ) -> KlingSubmit:
-    return KlingSubmit(path=path, poll_token=poll_token, body=body, kind=kind, prompt=prompt, yuan=yuan)
+    return KlingSubmit(
+        path=path,
+        poll_token=poll_token,
+        body=body,
+        kind=kind,
+        prompt=prompt,
+        yuan=yuan,
+        is_draft=is_draft,
+    )
 
 
 def _prepare_video(model: str, request: GenerationRequest, *, for_estimate: bool) -> KlingSubmit:
@@ -371,6 +390,8 @@ def _prepare_video(model: str, request: GenerationRequest, *, for_estimate: bool
     _reject_ordered_media(request, label)
     if request.audio_refs:
         raise ValidationError(f"{label} 不支持参考音频")
+    if model == "kling-4.5-preview":
+        return _video_45(request, label, for_estimate=for_estimate)
     if model == "kling-4.0":
         prompt = _prompt_40(request, required=not for_estimate, label=label)
         return _video_40(request, prompt, label, flash=False)
@@ -432,16 +453,133 @@ def _video_turbo(request: GenerationRequest, prompt: str, label: str) -> KlingSu
     )
 
 
-def _prompt_40(request: GenerationRequest, *, required: bool, label: str) -> str:
-    """4.0 按字符加权:英文 ≤26000、非英文 ≤11000,E/26000 + N/11000 ≤ 1。"""
+def _weighted_prompt(
+    request: GenerationRequest,
+    *,
+    max_en: int,
+    max_other: int,
+    required: bool,
+    label: str,
+) -> str:
+    """按字符加权计长:E/max_en + N/max_other ≤ 1,并归一媒体引用标记。"""
     text = request.prompt or ""
     if required and not text.strip():
         raise ValidationError(f"{label} 必须填写提示词")
     english = sum(1 for ch in text if ord(ch) < 128)
     others = len(text) - english
-    if english / 26000 + others / 11000 > 1:
-        raise ValidationError(f"{label} 提示词超长(英文 ≤26000 字符,非英文 ≤11000 字符)")
+    if english / max_en + others / max_other > 1:
+        raise ValidationError(f"{label} 提示词超长(英文 ≤{max_en} 字符,非英文 ≤{max_other} 字符)")
     return _normalize_media_mentions(text)
+
+
+def _prompt_45(request: GenerationRequest, *, required: bool, label: str) -> str:
+    return _weighted_prompt(request, max_en=52000, max_other=22000, required=required, label=label)
+
+
+def _video_45(request: GenerationRequest, label: str, *, for_estimate: bool) -> KlingSubmit:
+    """4.5 Preview 三路分发:文生 / 首尾帧图生 / 样片生正片(固定 1080p)。"""
+    draft_id = kling_draft_id_from_request(request)
+    drafting = is_kling_draft_flag(request.params)
+    if draft_id and drafting:
+        raise ValidationError(f"{label} 不能同时提交样片和正片")
+    if draft_id:
+        if not is_valid_kling_draft_id(draft_id):
+            raise ValidationError(f"{label} 的样片 ID 无效")
+        if not for_estimate:
+            if (request.prompt or "").strip():
+                raise ValidationError(f"{label} 正片不能再传提示词,上游会复用样片")
+            has_media = bool(
+                request.images
+                or request.video_refs
+                or request.audio_refs
+                or _element_ids(request, label)
+                or _voice_ids(request, label)
+            )
+            if has_media or not ordered_content_is_kling_draft_only(request, draft_id):
+                raise ValidationError(f"{label} 正片不能再传参考素材,上游会复用样片")
+            raw_ratio = request.params["ratio"] if "ratio" in request.params else ""
+            if (request.ratio or "").strip() or (isinstance(raw_ratio, str) and raw_ratio.strip()):
+                raise ValidationError(f"{label} 正片不能再传宽高比,上游会复用样片")
+            if "prompt_mode" in request.params:
+                raw_pm = request.params["prompt_mode"]
+                if isinstance(raw_pm, str) and raw_pm.strip():
+                    raise ValidationError(f"{label} 正片不能再传 prompt_mode,上游会复用样片")
+        duration = _duration(request, set(range(3, 46)), label)
+        yuan = video_yuan("kling-4.5-preview", resolution="1080p", seconds=duration, sound="", ref_video=False)
+        body: dict[str, JsonValue] = {
+            "draft_id": draft_id,
+            "settings": {"resolution": "1080p"},
+            "options": _options(request, label),
+        }
+        return _submit(
+            path="/draft-to-video/kling-4.5-preview",
+            poll_token=POLL_TASKS,
+            body=body,
+            kind="video",
+            prompt="",
+            yuan=yuan,
+            is_draft=False,
+        )
+    if request.video_refs:
+        raise ValidationError(f"{label} 不支持参考视频")
+    if _element_ids(request, label):
+        raise ValidationError(f"{label} 不支持主体")
+    if _voice_ids(request, label):
+        raise ValidationError(f"{label} 不支持音色")
+    prompt = _prompt_45(request, required=not for_estimate, label=label)
+    blobs = _images(request, maximum=2, label=label)
+    resolution = "480p" if drafting else _resolution(request, {"480p", "1080p"}, default="1080p", label=label)
+    duration = _duration(request, set(range(3, 46)), label)
+    prompt_mode = ""
+    if "prompt_mode" in request.params and request.params["prompt_mode"] is not None:
+        raw_mode = request.params["prompt_mode"]
+        if not isinstance(raw_mode, str) or raw_mode.strip():
+            prompt_mode = _choice(request, "prompt_mode", _PROMPT_MODE_45_SET, "director", label)
+    yuan = video_yuan("kling-4.5-preview", resolution=resolution, seconds=duration, sound="", ref_video=False)
+    is_draft_out = resolution == "480p"
+    if not blobs:
+        ratio = _ratio(request, _VIDEO_RATIO_45_SET, default="adaptive", label=label)
+        settings: dict[str, JsonValue] = {"resolution": resolution, "aspect_ratio": ratio, "duration": duration}
+        if prompt_mode:
+            settings["prompt_mode"] = prompt_mode
+        body = {
+            "prompt": prompt,
+            "settings": settings,
+            "options": _options(request, label),
+        }
+        return _submit(
+            path="/text-to-video/kling-4.5-preview",
+            poll_token=POLL_TASKS,
+            body=body,
+            kind="video",
+            prompt=prompt,
+            yuan=yuan,
+            is_draft=is_draft_out,
+        )
+    contents: list[JsonValue] = [_prompt_item(prompt), _frame_item("first_frame", blobs[0], 1)]
+    if len(blobs) == 2:
+        contents.append(_frame_item("last_frame", blobs[1], 2))
+    settings = {"resolution": resolution, "duration": duration}
+    if prompt_mode:
+        settings["prompt_mode"] = prompt_mode
+    body = {
+        "contents": contents,
+        "settings": settings,
+        "options": _options(request, label),
+    }
+    return _submit(
+        path="/image-to-video/kling-4.5-preview",
+        poll_token=POLL_TASKS,
+        body=body,
+        kind="video",
+        prompt=prompt,
+        yuan=yuan,
+        is_draft=is_draft_out,
+    )
+
+
+def _prompt_40(request: GenerationRequest, *, required: bool, label: str) -> str:
+    return _weighted_prompt(request, max_en=26000, max_other=11000, required=required, label=label)
 
 
 _FRAME_ROLE_ALIASES: dict[str, str] = {

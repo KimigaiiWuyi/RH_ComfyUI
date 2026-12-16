@@ -1,21 +1,28 @@
-"""可灵视频。五行菜单各一个模型,路径在 payload 里按输入拆开。"""
+"""可灵视频。按模型能力拆开路径、校验与计费。"""
 
 from __future__ import annotations
 
 from typing import ClassVar
 
 from ..bridge import VideoPipelineModel
+from ...core.base.errors import ValidationError
 from ...utils.core.types import PortSpec, PortType, CapabilityManifest
 from ...utils.core.request import TaskType, GenerationRequest
 from ...utils.core.pipeline import NodeDef
 from ...core.channels.channel import ChannelBinding
-from ...utils.backends.kling.billing import cny_to_points, video_point_bounds
-from ...utils.backends.kling.catalog import VIDEO_RATIOS, VIDEO_RATIOS_40
+from ...utils.backends.kling.draft import (
+    is_kling_draft_flag,
+    kling_draft_id_from_request,
+    apply_kling45_round_resolution,
+)
+from ...utils.backends.kling.billing import video_yuan, cny_to_points, video_point_bounds
+from ...utils.backends.kling.catalog import VIDEO_RATIOS, VIDEO_RATIOS_40, VIDEO_RATIOS_45
 from ...utils.backends.kling.channel import bindings_for
 from ...utils.backends.kling.payload import prepare
 
 _RATIOS = list(VIDEO_RATIOS)
 _RATIOS_40 = list(VIDEO_RATIOS_40)
+_RATIOS_45 = list(VIDEO_RATIOS_45)
 
 
 class _KlingVideo(VideoPipelineModel):
@@ -31,6 +38,9 @@ class _KlingVideo(VideoPipelineModel):
     _allow_video: ClassVar[bool] = False
     _max_videos: ClassVar[int] = 1
     _ratios: ClassVar[list[str]] = _RATIOS
+    _ratio_default: ClassVar[str] = "16:9"
+    _prompt_required: ClassVar[bool] = True
+    _prompt_help: ClassVar[str] = "视频描述"
     _point_cost: ClassVar[int] = 400
     _priority: ClassVar[int] = 48
     _audio_help: ClassVar[str] = "是否生成有声视频"
@@ -45,7 +55,12 @@ class _KlingVideo(VideoPipelineModel):
     @classmethod
     def node_def(cls) -> NodeDef:
         inputs: dict[str, PortSpec] = {
-            "prompt": PortSpec(type=PortType.TEXT, required=True, title="提示词", description="视频描述"),
+            "prompt": PortSpec(
+                type=PortType.TEXT,
+                required=cls._prompt_required,
+                title="提示词",
+                description=cls._prompt_help,
+            ),
             "images": PortSpec(
                 type=PortType.LIST,
                 item_type=PortType.IMAGE,
@@ -56,7 +71,7 @@ class _KlingVideo(VideoPipelineModel):
             ),
             "ratio": PortSpec(
                 type=PortType.ENUM,
-                default="16:9",
+                default=cls._ratio_default,
                 values=list(cls._ratios),
                 title="宽高比",
                 description="文生视频使用。图生视频跟随首帧,不单独传纵横比。",
@@ -104,6 +119,31 @@ class _KlingVideo(VideoPipelineModel):
                 value_titles={"feature": "特征参考", "base": "待编辑视频"},
                 title="视频角色",
                 description=cls._video_role_help,
+            )
+        if cls._name == "kling-4.5-preview":
+            inputs["prompt_mode"] = PortSpec(
+                type=PortType.ENUM,
+                default="director",
+                values=["director", "precision"],
+                value_titles={"director": "导演模式", "precision": "精准模式(白名单)"},
+                title="提示词模式",
+                description="默认 director;precision 需白名单开通。正片轮次不传。",
+            )
+            inputs["draft"] = PortSpec(
+                type=PortType.BOOLEAN,
+                default=False,
+                title="样片",
+                description="先生成 480p 样片,积分与普通 480p 相同。其它分辨率也会改成 480p。与 draft_task_id 互斥。",
+            )
+            inputs["draft_task_id"] = PortSpec(
+                type=PortType.STRING,
+                required=False,
+                title="样片ID",
+                description=(
+                    "480p 样片返回的 draft_id(outputs[].id,也兼容样片任务号),用来生成 1080p 正片。"
+                    "不能再传提示词、素材、宽高比与 prompt_mode。"
+                    "duration 只参与本地计价,不会上行。有效期 14 天,且须走样片同一通道。"
+                ),
             )
         if cls._name in {"kling-4.0", "kling-4.0-flash"}:
             role_titles = {"first": "首帧", "middle": "中间帧", "last": "尾帧", "refer": "参考图"}
@@ -169,6 +209,70 @@ class _KlingVideo(VideoPipelineModel):
                 continue
             return await binding.channel.unavailable_reason()
         return f"{self.display_name} 暂不可用"
+
+
+class Kling45PreviewVideo(_KlingVideo):
+    _name = "kling-4.5-preview"
+    _display = "Kling 4.5 Preview"
+    _description = "文生、首帧或首尾帧，支持 480p 样片与 1080p 样片生正片，3~45 秒"
+    _knowledge = (
+        "0 张文生(支持 adaptive/16:9/9:16/1:1/4:3/3:4/21:9);1 张图=首帧,2 张图=首尾帧(按首帧、尾帧顺序,"
+        "提示词可用 @image_1/@image_2 引用)。时长 3~45 秒,分辨率 480p(样片) / 1080p(正片)。"
+        "声音写在提示词中,没有独立开关。prompt_mode 默认 director,precision 需白名单。"
+        "\n样片和正片是两轮,由用户分开确认。用户只说生成视频时走普通生成,不要擅自开样片,"
+        "也不要在样片返回后同一轮自动接正片。用户明确要先看预览时才 draft=true(或 resolution=480p),"
+        "仅 480p。样片返回 draft_id 后停下来给用户看。用户之后明确同意,才单独提交正片:"
+        "draft_task_id 为该样片 ID,只出 1080p,另计 1080p 积分。正片不能再传提示词、参考素材、宽高比与 prompt_mode。"
+        "样片自生成成功起 14 天内有效,且须走样片同一通道。"
+    )
+    _resolutions = ["1080p", "480p"]
+    _duration = (3, 45)
+    _max_images = 2
+    _allow_video = False
+    _ratios = _RATIOS_45
+    _ratio_default = "adaptive"
+    _prompt_required = False
+    _prompt_help = "视频描述(正片轮次填写 draft_task_id 时留空,再传会报错)。"
+    _point_cost = 750
+    _audio_help = "4.5 Preview 的声音写在提示词(对白/环境声/配乐),没有独立开关;此项不改变上游请求与积分。"
+    _images_help = "0~2 张。0 张文生;1 张为首帧;2 张为首尾帧。正片轮次请留空。"
+    _priority = 54
+
+    def validate(self, request: GenerationRequest) -> None:
+        apply_kling45_round_resolution(request)
+        super().validate(request)
+        if kling_draft_id_from_request(request):
+            pinned = (request.channel or "").strip()
+            if not pinned or pinned == "auto":
+                raise ValidationError(f"{self.display_name} 正片必须指定样片所在通道")
+
+    def settle_cost(self, request: GenerationRequest, usage: dict[str, object]) -> int | None:
+        """若上游返回实际计费时长 output_duration,按实测时长对齐积分。"""
+        if "output_duration" not in usage:
+            return None
+        raw_dur = usage["output_duration"]
+        if isinstance(raw_dur, bool) or raw_dur is None:
+            return None
+        if isinstance(raw_dur, (int, float)):
+            seconds = int(round(float(raw_dur)))
+        elif isinstance(raw_dur, str) and raw_dur.strip():
+            try:
+                seconds = int(round(float(raw_dur.strip())))
+            except ValueError:
+                return None
+        else:
+            return None
+        if seconds < 1:
+            return None
+        if kling_draft_id_from_request(request):
+            resolution = "1080p"
+        elif is_kling_draft_flag(request.params):
+            resolution = "480p"
+        else:
+            resolution = (request.resolution or "1080p").strip().lower() or "1080p"
+        if resolution not in {"480p", "1080p"}:
+            return None
+        return cny_to_points(video_yuan(self.name, resolution=resolution, seconds=seconds, sound="", ref_video=False))
 
 
 class Kling40Video(_KlingVideo):
@@ -285,6 +389,7 @@ class Kling25TurboVideo(_KlingVideo):
 
 
 KLING_VIDEO_MODELS = [
+    Kling45PreviewVideo,
     Kling40Video,
     Kling40FlashVideo,
     Kling30TurboVideo,
@@ -302,5 +407,6 @@ __all__ = [
     "Kling30Video",
     "Kling40FlashVideo",
     "Kling40Video",
+    "Kling45PreviewVideo",
     "KlingO1Video",
 ]

@@ -1237,6 +1237,51 @@ class DraftTaskOrigin(NamedTuple):
     user_id: str
 
 
+class KlingDraftOrigin(NamedTuple):
+    """按样片 output_id 或上游任务号找回的 Kling 4.5 消费行。"""
+
+    channel: str
+    status: str
+    created_at: datetime
+    duration_seconds: int | None
+    output_duration: int | None
+    resolution: str
+    user_id: str
+    draft_output_id: str
+    draft_expires_at: int | None
+
+
+def _kling_positive_int(raw: object) -> int | None:
+    if isinstance(raw, bool) or raw is None:
+        return None
+    if isinstance(raw, int):
+        return raw if raw > 0 else None
+    if isinstance(raw, float):
+        rounded = int(round(raw))
+        return rounded if rounded > 0 else None
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return None
+        try:
+            rounded = int(round(float(text)))
+        except ValueError:
+            return None
+        return rounded if rounded > 0 else None
+    return None
+
+
+def _kling_resolution_from_request_body(raw_body: str) -> str:
+    body = _extra_params_object(raw_body)
+    if "settings" not in body:
+        return ""
+    settings = body["settings"]
+    if not isinstance(settings, dict) or "resolution" not in settings:
+        return ""
+    res = settings["resolution"]
+    return res.strip().lower() if isinstance(res, str) else ""
+
+
 def _input_video_duration_value(extra: dict[str, Any]) -> float | None:
     if "input_video_duration" not in extra:
         return None
@@ -2542,6 +2587,67 @@ class RHComfyuiTaskRecord(SQLModel, table=True):
                 duration_seconds=duration,
                 input_video_duration=_input_video_duration_value(extra),
                 user_id=owner,
+            )
+        return None
+
+    @classmethod
+    @with_read_session
+    async def find_kling_draft_origin(
+        cls,
+        session: AsyncSession,
+        draft_or_task_id: str,
+    ) -> KlingDraftOrigin | None:
+        """按样片 outputs[].id 或任务号找最近一条 kling-4.5-preview 消费行。"""
+        tid = draft_or_task_id.strip()
+        if not tid:
+            return None
+        conditions = [
+            col(cls.raw_response_json).contains(f'"output_id": "{tid}"', autoescape=True),
+            col(cls.raw_response_json).contains(f'"output_id":"{tid}"', autoescape=True),
+            col(cls.extra_params_json).contains(f'"vendor_task_id": "{tid}"', autoescape=True),
+            col(cls.extra_params_json).contains(f'"vendor_task_id":"{tid}"', autoescape=True),
+        ]
+        if not tid.startswith("v:"):
+            conditions.append(col(cls.extra_params_json).contains(f'"vendor_task_id": "v:{tid}"', autoescape=True))
+            conditions.append(col(cls.extra_params_json).contains(f'"vendor_task_id":"v:{tid}"', autoescape=True))
+        stmt = (
+            select(cls)
+            .where(col(cls.task_name) == "kling-4.5-preview")
+            .where(or_(*conditions))
+            .order_by(col(cls.id).desc())
+            .limit(20)
+        )
+        rows = (await session.execute(stmt)).scalars().all()
+        for row in rows:
+            found_vendor, vendor_channel = _vendor_identity(row.extra_params_json or "")
+            raw = _extra_params_object(row.raw_response_json or "")
+            raw_oid = raw["output_id"] if "output_id" in raw else ""
+            output_id = raw_oid.strip() if isinstance(raw_oid, str) else ""
+            matched = (
+                output_id == tid or found_vendor == tid or (not tid.startswith("v:") and found_vendor == f"v:{tid}")
+            )
+            if not matched:
+                continue
+            expires_raw = raw["draft_expires_at"] if "draft_expires_at" in raw else None
+            expires_at = _kling_positive_int(expires_raw)
+            out_dur_raw = raw["output_duration"] if "output_duration" in raw else None
+            output_duration = _kling_positive_int(out_dur_raw)
+            channel = vendor_channel or (row.backend_provider.strip() if isinstance(row.backend_provider, str) else "")
+            resolution = row.resolution.strip().lower() if isinstance(row.resolution, str) else ""
+            if not resolution:
+                resolution = _kling_resolution_from_request_body(row.request_body_json or "")
+            duration = row.duration_seconds if isinstance(row.duration_seconds, int) else None
+            owner = row.user_id if isinstance(row.user_id, str) else ""
+            return KlingDraftOrigin(
+                channel=channel,
+                status=row.status or "",
+                created_at=row.created_at,
+                duration_seconds=duration,
+                output_duration=output_duration,
+                resolution=resolution,
+                user_id=owner,
+                draft_output_id=output_id,
+                draft_expires_at=expires_at,
             )
         return None
 
