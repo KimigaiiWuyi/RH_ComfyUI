@@ -883,13 +883,14 @@ async def estimate_model_points(
         MediaRef(kind=MediaKind.VIDEO, data=b"") for _ in range(max(num_video_refs, 0))
     ]
 
-    # ratio/duration 顶层:Seedance 等从 request 顶层字段读
+    # ratio/duration/generate_audio 顶层:Seedance/Kling 等从 request 顶层字段读
     req = GenerationRequest(
         task_type=TaskType.IMAGE,
         prompt="",
         ratio=ratio,
         resolution=resolution,
         duration=duration if duration is not None else 5,
+        generate_audio=generate_audio if generate_audio is not None else True,
         params=params,
         images=placeholder_images,
         video_refs=placeholder_video_refs,

@@ -302,10 +302,8 @@ points  = ceil(seconds × rate × 100)   # 1 元 = 100 积分,最小 1
 ### 场景 D:加新计费维度(视频专用:resolution / duration / generate_audio / num_video_refs)
 
 跟场景 C 同结构,但参数必须**双轨透传**:
-- `resolution` / `duration` 既有顶层字段(Seedance 等从 `request.resolution` /
-  `request.duration` 读),也有 params 字段(其他模型可能从 `request.params["resolution"]` 读)
-- `generate_audio` 只放 `request.params["generate_audio"]`(Seedance 1.5 Pro mapper)
-- `num_video_refs` 用占位 `[object()] * N` 让 `len()` 命中(`video_refs: list[MediaRef]`)
+- `resolution` / `duration` / `generate_audio` 必须双轨透传：既写顶层字段（Seedance/Kling 等从 `request.resolution` / `request.duration` / `request.generate_audio` 读），也写进 `request.params`（其他模型从 `request.params` 读）
+- `num_input_images` / `num_video_refs` 用空占位（`[b""]*N` / `MediaRef(data=b"")`）让 `len()` 命中；凡 `estimate_cost()` 复用 `prepare(..., for_estimate=True)` 的后端（如 `kling/payload.py`、`fal/payload_h3.py`），**必须**把 `for_estimate` 透传到图片/视频读取函数以放行空占位（同时保留真实提交时的非空校验）
 
 详见 `rh_models/api.py:475-600` 完整实现。
 
@@ -405,6 +403,22 @@ key 不匹配 → 永远 None → 默认 2K。
 **防御**:**estimate_cost 读哪个 key,estimate API 就必须写哪个 key**。
 如果模型有内部别名(早期 schema 的 size_mode),用 `or` 兼容。
 generate 路径同样把这些键放进 `request.params`(见 [§6.6](./06-entry-points.md)),不要另起一套名字。
+
+### Bug #7 — `for_estimate=True` 校验空占位媒体导致回落静态价
+
+**症状**:`kling-4.5-preview`、`kling-4.0`、`h3max`、`h3maxturbo` 等在 `estimate_cost()` 内复用 `prepare(..., for_estimate=True)` 的模型，传入任意参考图/参考视频后估价回落静态 `point_cost`。
+
+**根因**:`estimate_model_points` 传入 `images=[b""]*N` 与 `MediaRef(data=b"")` 占位，`prepare(..., for_estimate=True)` 未把 `for_estimate` 透传到图片/视频读取器，触发「参考图是空的 / 参考素材缺少内容」`ValidationError`。
+
+**修复**:`utils/backends/kling/payload.py` 与 `utils/backends/fal/payload_h3.py` 在 `for_estimate=True` 时跳过空字节/空 URL 内容校验，仅保留数量与能力冲突校验；真实提交（`for_estimate=False`）行为不变。
+
+### Bug #8 — `generate_audio` 未写顶层 `GenerationRequest.generate_audio`
+
+**症状**:`kling-3.0` / `kling-2.6` 在 `/models/estimate` 传 `generate_audio=false` 时仍按有声计价，甚至触发 `kling-2.6`「有声只支持 1080p」报错回落静态价。
+
+**根因**:`estimate_model_points` 只写了 `params["generate_audio"]`，未传 `GenerationRequest(generate_audio=...)`，顶层默认恒为 `True`。
+
+**修复**:`rh_models/api.py` 构造 `GenerationRequest` 时同步传入 `generate_audio=generate_audio if generate_audio is not None else True`。
 
 ## 15.5 改计费时自检清单
 

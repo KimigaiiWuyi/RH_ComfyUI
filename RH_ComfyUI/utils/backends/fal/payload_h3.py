@@ -60,32 +60,38 @@ class _Inputs:
     extra_text: list[str]  # OC 里的文本段,并入 prompt
 
 
-def _ref_uri(ref: MediaRef, *, label: str) -> str:
+def _ref_uri(ref: MediaRef, *, label: str, for_estimate: bool = False) -> str:
     """MediaRef → 上游可取的 URL:url 透传,data 转 data URI。"""
     if isinstance(ref.url, str) and ref.url.strip():
         return ref.url.strip()
     data = ref.data
     if not data:
+        if for_estimate:
+            # 估价路径用空 MediaRef 占位只传数量,不校验内容。
+            return "https://placeholder.invalid/media"
         raise ValidationError(f"{label} 的参考素材缺少内容(data/url 至少其一)")
     mime = ref.mime_type or sniff_mime_for_kind_known(data, ref.kind) or "application/octet-stream"
     return f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}"
 
 
-def _flat_inputs(request: GenerationRequest, *, label: str) -> _Inputs:
+def _flat_inputs(request: GenerationRequest, *, label: str, for_estimate: bool = False) -> _Inputs:
     media: list[_Media] = []
     for blob in request.images:
         if not blob:
+            if for_estimate:
+                media.append(_Media(MediaKind.IMAGE, "https://placeholder.invalid/image.png", ""))
+                continue
             raise ValidationError(f"{label} 的参考图是空的")
         mime = sniff_mime_for_kind_known(blob, MediaKind.IMAGE) or "image/png"
         media.append(_Media(MediaKind.IMAGE, f"data:{mime};base64,{base64.b64encode(blob).decode('ascii')}", ""))
     for ref in request.video_refs:
-        media.append(_Media(MediaKind.VIDEO, _ref_uri(ref, label=label), ref.role or ""))
+        media.append(_Media(MediaKind.VIDEO, _ref_uri(ref, label=label, for_estimate=for_estimate), ref.role or ""))
     for ref in request.audio_refs:
-        media.append(_Media(MediaKind.AUDIO, _ref_uri(ref, label=label), ref.role or ""))
+        media.append(_Media(MediaKind.AUDIO, _ref_uri(ref, label=label, for_estimate=for_estimate), ref.role or ""))
     return _Inputs(media=media, oc_order=False, extra_text=[])
 
 
-def _ordered_inputs(request: GenerationRequest, *, label: str) -> _Inputs:
+def _ordered_inputs(request: GenerationRequest, *, label: str, for_estimate: bool = False) -> _Inputs:
     """ordered_content → 有序素材 + 文本段;text 段并入 prompt。"""
     media: list[_Media] = []
     texts: list[str] = []
@@ -99,14 +105,14 @@ def _ordered_inputs(request: GenerationRequest, *, label: str) -> _Inputs:
         if item.media is None:
             continue
         role = (item.media.role or item.role or "").strip().lower()
-        media.append(_Media(item.media.kind, _ref_uri(item.media, label=label), role))
+        media.append(_Media(item.media.kind, _ref_uri(item.media, label=label, for_estimate=for_estimate), role))
     return _Inputs(media=media, oc_order=True, extra_text=texts)
 
 
-def _inputs(request: GenerationRequest, *, label: str) -> _Inputs:
+def _inputs(request: GenerationRequest, *, label: str, for_estimate: bool = False) -> _Inputs:
     if request.ordered_content:
-        return _ordered_inputs(request, label=label)
-    return _flat_inputs(request, label=label)
+        return _ordered_inputs(request, label=label, for_estimate=for_estimate)
+    return _flat_inputs(request, label=label, for_estimate=for_estimate)
 
 
 def _duration(request: GenerationRequest, *, label: str) -> Decimal:
@@ -286,7 +292,7 @@ def prepare_h3(model_name: str, request: GenerationRequest, *, for_estimate: boo
     turbo = model_name == "h3maxturbo"
     label = _label(model_name)
     prompt = (request.prompt or "").strip()
-    inputs = _inputs(request, label=label)
+    inputs = _inputs(request, label=label, for_estimate=for_estimate)
     # OC 文本段并入 prompt(调用方常把提示词放在首个 text 段,避免重复)
     for text in inputs.extra_text:
         if text != prompt:

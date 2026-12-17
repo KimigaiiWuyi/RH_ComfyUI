@@ -153,3 +153,76 @@ def test_wan30_accepts_resolution_and_duration():
     assert r_low["point_cost"] == 60
     assert r_high["point_cost"] == 3600
     assert r_high["point_cost"] > r_low["point_cost"]
+
+
+def test_kling_45_preview_resolution_and_placeholder_images_estimate():
+    """kling-4.5-preview: 480p(40/s) 与 1080p(150/s) 带占位参考图时都应正常动态估算。"""
+    r480_t2v = asyncio.run(estimate_model_points("kling-4.5-preview", resolution="480p", duration=5))
+    r1080_t2v = asyncio.run(estimate_model_points("kling-4.5-preview", resolution="1080p", duration=5))
+    r480_i2v = asyncio.run(
+        estimate_model_points("kling-4.5-preview", resolution="480p", duration=5, num_input_images=1)
+    )
+    r1080_i2v = asyncio.run(
+        estimate_model_points("kling-4.5-preview", resolution="1080p", duration=10, num_input_images=2)
+    )
+    assert r480_t2v["point_cost"] == 200
+    assert r1080_t2v["point_cost"] == 750
+    assert r480_i2v["point_cost"] == 200
+    assert "error" not in r480_i2v
+    assert r1080_i2v["point_cost"] == 1500
+    assert "error" not in r1080_i2v
+
+
+def test_kling_40_and_image_accept_placeholder_media_in_estimate():
+    """kling-4.0 占位视频与 kling-image-2.1 占位多图估价不再误报空图/缺 URL。"""
+    r40_img = asyncio.run(estimate_model_points("kling-4.0", resolution="720p", duration=5, num_input_images=1))
+    r40_vid = asyncio.run(
+        estimate_model_points(
+            "kling-4.0",
+            resolution="720p",
+            duration=5,
+            num_video_refs=1,
+            input_video_duration=10.0,
+        )
+    )
+    r_img21 = asyncio.run(estimate_model_points("kling-image-2.1", num_input_images=2))
+    assert r40_img["point_cost"] == 500
+    assert "error" not in r40_img
+    assert r40_vid["point_cost"] == 900
+    assert "error" not in r40_vid
+    assert r_img21["point_cost"] == 40
+    assert "error" not in r_img21
+
+
+def test_h3max_and_turbo_accept_placeholder_media_in_estimate():
+    """h3max / h3maxturbo 带占位图/视频估价不再报空图或缺少内容,且 Turbo 参考模式按参考档计价。"""
+    for model in ("h3max", "h3maxturbo"):
+        r480 = asyncio.run(estimate_model_points(model, resolution="480p", duration=5, num_input_images=1))
+        r1080 = asyncio.run(estimate_model_points(model, resolution="1080p", duration=5, num_input_images=1))
+        r_ref = asyncio.run(
+            estimate_model_points(model, resolution="768p", duration=5, num_input_images=1, num_video_refs=1)
+        )
+        assert "error" not in r480
+        assert "error" not in r1080
+        assert "error" not in r_ref
+        assert r1080["point_cost"] > r480["point_cost"]
+    # Turbo 文图生半价 vs 参考模式同按标准档:1080p 5s 图生应显著低于参考模式
+    turbo_i2v = asyncio.run(estimate_model_points("h3maxturbo", resolution="1080p", duration=5, num_input_images=1))
+    turbo_ref = asyncio.run(estimate_model_points("h3maxturbo", resolution="1080p", duration=5, num_input_images=3))
+    assert turbo_ref["point_cost"] > turbo_i2v["point_cost"]
+
+
+def test_kling_generate_audio_top_level_propagates_in_estimate():
+    """estimate_model_points 必须把 generate_audio 传到 GenerationRequest 顶层,kling-3.0/2.6 无声档生效。"""
+    k3_on = asyncio.run(estimate_model_points("kling-3.0", resolution="720p", duration=5, generate_audio=True))
+    k3_off = asyncio.run(estimate_model_points("kling-3.0", resolution="720p", duration=5, generate_audio=False))
+    assert k3_on["point_cost"] == 450
+    assert k3_off["point_cost"] == 300
+
+    k26_720_off = asyncio.run(estimate_model_points("kling-2.6", resolution="720p", duration=5, generate_audio=False))
+    k26_1080_off = asyncio.run(estimate_model_points("kling-2.6", resolution="1080p", duration=5, generate_audio=False))
+    k26_1080_on = asyncio.run(estimate_model_points("kling-2.6", resolution="1080p", duration=5, generate_audio=True))
+    assert "error" not in k26_720_off
+    assert k26_720_off["point_cost"] == 150
+    assert k26_1080_off["point_cost"] == 250
+    assert k26_1080_on["point_cost"] == 500

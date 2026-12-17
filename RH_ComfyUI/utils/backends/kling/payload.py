@@ -92,19 +92,25 @@ def _b64(blob: bytes, label: str) -> str:
     return base64.b64encode(blob).decode("ascii")
 
 
-def _images(request: GenerationRequest, *, maximum: int, label: str) -> list[str]:
+def _images(request: GenerationRequest, *, maximum: int, label: str, for_estimate: bool = False) -> list[str]:
     if len(request.images) > maximum:
         raise ValidationError(f"{label} 最多 {maximum} 张参考图,当前 {len(request.images)} 张")
+    if for_estimate:
+        # 估价路径用空 bytes 占位只传数量,不校验内容也不做 base64。
+        return ["" for _ in request.images]
     return [_b64(blob, label) for blob in request.images]
 
 
-def _video_urls(request: GenerationRequest, label: str, maximum: int = 1) -> list[str]:
+def _video_urls(request: GenerationRequest, label: str, maximum: int = 1, *, for_estimate: bool = False) -> list[str]:
     if len(request.video_refs) > maximum:
         raise ValidationError(f"{label} 最多 {maximum} 段参考视频")
     urls: list[str] = []
     for ref in request.video_refs:
         url = ref.url.strip() if isinstance(ref.url, str) else ""
         if not url:
+            if for_estimate:
+                urls.append("https://placeholder.invalid/video.mp4")
+                continue
             raise ValidationError(f"{label} 的参考视频只接受可访问的 URL")
         urls.append(url)
     return urls
@@ -394,31 +400,31 @@ def _prepare_video(model: str, request: GenerationRequest, *, for_estimate: bool
         return _video_45(request, label, for_estimate=for_estimate)
     if model == "kling-4.0":
         prompt = _prompt_40(request, required=not for_estimate, label=label)
-        return _video_40(request, prompt, label, flash=False)
+        return _video_40(request, prompt, label, flash=False, for_estimate=for_estimate)
     if model == "kling-4.0-flash":
         prompt = _prompt_40(request, required=not for_estimate, label=label)
-        return _video_40(request, prompt, label, flash=True)
+        return _video_40(request, prompt, label, flash=True, for_estimate=for_estimate)
     limit = 3072 if model in {"kling-3.0-turbo", "kling-3.0"} else 2500
     prompt = _prompt(request, limit=limit, required=not for_estimate, label=label)
     if model in {"kling-3.0", "kling-o1"}:
         prompt = _normalize_media_mentions(prompt)
     if model == "kling-3.0-turbo":
-        return _video_turbo(request, prompt, label)
+        return _video_turbo(request, prompt, label, for_estimate=for_estimate)
     if model == "kling-3.0":
-        return _video_30(request, prompt, label)
+        return _video_30(request, prompt, label, for_estimate=for_estimate)
     if model == "kling-o1":
-        return _video_o1(request, prompt, label)
+        return _video_o1(request, prompt, label, for_estimate=for_estimate)
     if model == "kling-2.6":
-        return _video_26(request, prompt, label)
-    return _video_25(request, prompt, label)
+        return _video_26(request, prompt, label, for_estimate=for_estimate)
+    return _video_25(request, prompt, label, for_estimate=for_estimate)
 
 
-def _video_turbo(request: GenerationRequest, prompt: str, label: str) -> KlingSubmit:
+def _video_turbo(request: GenerationRequest, prompt: str, label: str, *, for_estimate: bool = False) -> KlingSubmit:
     if request.video_refs:
         raise ValidationError(f"{label} 不支持参考视频")
     if _element_ids(request, label):
         raise ValidationError(f"{label} 不支持主体")
-    blobs = _images(request, maximum=1, label=label)
+    blobs = _images(request, maximum=1, label=label, for_estimate=for_estimate)
     resolution = _resolution(request, {"720p", "1080p"}, default="720p", label=label)
     duration = _duration(request, set(range(3, 16)), label)
     yuan = video_yuan("kling-3.0-turbo", resolution=resolution, seconds=duration, sound="always", ref_video=False)
@@ -527,7 +533,7 @@ def _video_45(request: GenerationRequest, label: str, *, for_estimate: bool) -> 
     if _voice_ids(request, label):
         raise ValidationError(f"{label} 不支持音色")
     prompt = _prompt_45(request, required=not for_estimate, label=label)
-    blobs = _images(request, maximum=2, label=label)
+    blobs = _images(request, maximum=2, label=label, for_estimate=for_estimate)
     resolution = "480p" if drafting else _resolution(request, {"480p", "1080p"}, default="1080p", label=label)
     duration = _duration(request, set(range(3, 46)), label)
     prompt_mode = ""
@@ -637,9 +643,11 @@ def _frame_roles(request: GenerationRequest, count: int, label: str, *, flash: b
     return roles
 
 
-def _video_40(request: GenerationRequest, prompt: str, label: str, *, flash: bool) -> KlingSubmit:
-    blobs = _images(request, maximum=10, label=label)
-    videos = _video_urls(request, label, maximum=5)
+def _video_40(
+    request: GenerationRequest, prompt: str, label: str, *, flash: bool, for_estimate: bool = False
+) -> KlingSubmit:
+    blobs = _images(request, maximum=10, label=label, for_estimate=for_estimate)
+    videos = _video_urls(request, label, maximum=5, for_estimate=for_estimate)
     elements = _element_ids(request, label)
     voices = _voice_ids(request, label, maximum=3)
     if flash and voices:
@@ -834,9 +842,9 @@ def _standard_audio(request: GenerationRequest) -> str:
     return "native" if request.generate_audio else "off"
 
 
-def _video_30(request: GenerationRequest, prompt: str, label: str) -> KlingSubmit:
-    blobs = _images(request, maximum=7, label=label)
-    videos = _video_urls(request, label)
+def _video_30(request: GenerationRequest, prompt: str, label: str, *, for_estimate: bool = False) -> KlingSubmit:
+    blobs = _images(request, maximum=7, label=label, for_estimate=for_estimate)
+    videos = _video_urls(request, label, for_estimate=for_estimate)
     elements = _element_ids(request, label)
     resolution = _resolution(request, {"720p", "1080p", "4k"}, default="720p", label=label)
     duration = _duration(request, set(range(3, 16)), label)
@@ -910,9 +918,9 @@ def _video_30(request: GenerationRequest, prompt: str, label: str) -> KlingSubmi
     )
 
 
-def _video_o1(request: GenerationRequest, prompt: str, label: str) -> KlingSubmit:
-    blobs = _images(request, maximum=7, label=label)
-    videos = _video_urls(request, label)
+def _video_o1(request: GenerationRequest, prompt: str, label: str, *, for_estimate: bool = False) -> KlingSubmit:
+    blobs = _images(request, maximum=7, label=label, for_estimate=for_estimate)
+    videos = _video_urls(request, label, for_estimate=for_estimate)
     elements = _element_ids(request, label)
     if request.resolution and request.resolution.strip().lower() == "4k":
         raise ValidationError(f"{label} 不支持 4k")
@@ -1017,12 +1025,12 @@ def _video_omni(
     return _submit(path=path, poll_token=POLL_TASKS, body=body, kind="video", prompt=prompt, yuan=yuan)
 
 
-def _video_26(request: GenerationRequest, prompt: str, label: str) -> KlingSubmit:
+def _video_26(request: GenerationRequest, prompt: str, label: str, *, for_estimate: bool = False) -> KlingSubmit:
     if request.video_refs:
         raise ValidationError(f"{label} 不支持参考视频")
     if _element_ids(request, label):
         raise ValidationError(f"{label} 不支持主体")
-    blobs = _images(request, maximum=2, label=label)
+    blobs = _images(request, maximum=2, label=label, for_estimate=for_estimate)
     voices = _voice_ids(request, label)
     duration = _duration(request, {5, 10}, label)
     explicit = (request.resolution or "").strip().lower()
@@ -1088,12 +1096,12 @@ def _video_26(request: GenerationRequest, prompt: str, label: str) -> KlingSubmi
     )
 
 
-def _video_25(request: GenerationRequest, prompt: str, label: str) -> KlingSubmit:
+def _video_25(request: GenerationRequest, prompt: str, label: str, *, for_estimate: bool = False) -> KlingSubmit:
     if request.video_refs:
         raise ValidationError(f"{label} 不支持参考视频")
     if _element_ids(request, label):
         raise ValidationError(f"{label} 不支持主体")
-    blobs = _images(request, maximum=2, label=label)
+    blobs = _images(request, maximum=2, label=label, for_estimate=for_estimate)
     duration = _duration(request, {5, 10}, label)
     explicit = (request.resolution or "").strip().lower()
     if len(blobs) == 2:
@@ -1139,7 +1147,7 @@ def _prepare_image(model: str, request: GenerationRequest, *, for_estimate: bool
 
 
 def _image_30(request: GenerationRequest, label: str, *, for_estimate: bool) -> KlingSubmit:
-    blobs = _images(request, maximum=10, label=label)
+    blobs = _images(request, maximum=10, label=label, for_estimate=for_estimate)
     elements = _element_ids(request, label)
     size = _image_size(request, {"1k", "2k", "4k"}, label)
     ratio = _ratio(request, _IMAGE_RATIO_AUTO, default="16:9", label=label)
@@ -1175,7 +1183,7 @@ def _image_30(request: GenerationRequest, label: str, *, for_estimate: bool) -> 
 
 
 def _image_omni_model(request: GenerationRequest, label: str, *, for_estimate: bool) -> KlingSubmit:
-    blobs = _images(request, maximum=10, label=label)
+    blobs = _images(request, maximum=10, label=label, for_estimate=for_estimate)
     elements = _element_ids(request, label)
     size = _image_size(request, {"1k", "2k"}, label)
     ratio = _ratio(request, _IMAGE_RATIO_AUTO, default="16:9", label=label)
@@ -1306,7 +1314,7 @@ def _image_omni(
 
 
 def _image_21(request: GenerationRequest, label: str, *, for_estimate: bool) -> KlingSubmit:
-    blobs = _images(request, maximum=4, label=label)
+    blobs = _images(request, maximum=4, label=label, for_estimate=for_estimate)
     if _element_ids(request, label):
         raise ValidationError(f"{label} 不支持主体 ID,多图请直接传参考图")
     size = _image_size(request, {"1k", "2k"}, label)
@@ -1350,7 +1358,7 @@ def _image_21(request: GenerationRequest, label: str, *, for_estimate: bool) -> 
 
 def _image_common(request: GenerationRequest, label: str, *, for_estimate: bool) -> KlingSubmit:
     mode = _choice(request, "task_mode", {"expand", "subject"}, "expand", label)
-    blobs = _images(request, maximum=1, label=label)
+    blobs = _images(request, maximum=1, label=label, for_estimate=for_estimate)
     if len(blobs) != 1:
         action = "主体补全" if mode == "subject" else "扩图"
         raise ValidationError(f"{label} 的{action}需要 1 张图片")
