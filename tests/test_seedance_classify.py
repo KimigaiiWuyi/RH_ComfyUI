@@ -306,3 +306,17 @@ def test_two_distinct_audios_in_oc_stay_two():
     spec = classify_video_spec(req)
     assert len(spec.audios()) == 2
     assert [s.kind for s in spec.ordered_segments] == ["text", "media", "text", "media"]
+
+
+def test_media_only_ordered_content_preserves_top_level_prompt():
+    """ordered_content 仅含媒体项时必须把 request.prompt 补进首段 text，防止 Ark 丢全文。"""
+    req = GenerationRequest(
+        task_type=TaskType.VIDEO,
+        prompt="AAA冷笑挑衅「就剩一个残血诸葛亮」，@图片1 诸葛亮淡定挥扇",
+        ordered_content=[_ref_img_item(b"ZGL"), _ref_img_item(b"CC")],
+        params={"frame_mode": "reference"},
+    )
+    spec = classify_video_spec(req)
+    assert len(spec.images()) == 2
+    assert [s.kind for s in spec.ordered_segments] == ["text", "media", "media"]
+    assert spec.ordered_segments[0].text == "AAA冷笑挑衅「就剩一个残血诸葛亮」，@图片1 诸葛亮淡定挥扇"

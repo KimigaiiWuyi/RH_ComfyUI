@@ -358,6 +358,11 @@ def classify_video_spec(request: GenerationRequest) -> VideoGenSpec:
             media.append(spec_media)
             ordered_segments.append(OrderedSegment(kind="media", media=spec_media))
 
+        # 仅含媒体项的 ordered_content 必须保留顶层 request.prompt，避免 Ark 丢全文。
+        if base_prompt.strip() and not any(s.kind == "text" for s in ordered_segments):
+            rewritten_base = _rewrite_image_refs(base_prompt.strip(), orig_to_deduped)
+            ordered_segments.insert(0, OrderedSegment(kind="text", text=rewritten_base))
+
         # 有序分支也要把"连线但未进 ordered_content"的扁平 video/audio/images
         # 追加进尾部(HTTP 调用方通常已写进 OC;Agent/命令部分路径
         # 会把未 @ 的素材只放在 video_refs/images 里 —— 旧逻辑会整批丢掉)。
