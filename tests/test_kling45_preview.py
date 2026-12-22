@@ -529,3 +529,53 @@ def test_find_kling_draft_origin_against_real_sqlite(monkeypatch: pytest.MonkeyP
         await engine.dispose()
 
     asyncio.run(_go())
+
+
+def _real_png(w: int, h: int) -> bytes:
+    from io import BytesIO
+    from PIL import Image
+
+    buf = BytesIO()
+    Image.new("RGB", (w, h), (40, 80, 120)).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _image_size(data: bytes) -> tuple[int, int]:
+    from io import BytesIO
+    from PIL import Image
+
+    with Image.open(BytesIO(data)) as img:
+        return img.size
+
+
+def test_kling_video_prepare_request_upscales_and_pads_reference_images() -> None:
+    from RH_ComfyUI.models.video.kling import Kling40Video
+
+    async def _go() -> None:
+        model45 = Kling45PreviewVideo()
+        model40 = Kling40Video()
+
+        # 1) 宽或高 < 300px：自动等比放大到宽高均 ≥ 300px
+        out_small = await model45.prepare_request(_req(images=[_real_png(150, 200), _real_png(480, 200)]))
+        w1, h1 = _image_size(out_small.images[0])
+        w2, h2 = _image_size(out_small.images[1])
+        assert w1 >= 300 and h1 >= 300
+        assert w2 >= 300 and h2 >= 300
+
+        # 2) 宽高比超出 2:5–5:2 (0.40–2.50)：自动补白边到合法范围且两维仍 ≥ 300px
+        out_wide = await model45.prepare_request(_req(images=[_real_png(1200, 300)]))
+        ww, wh = _image_size(out_wide.images[0])
+        assert ww >= 300 and wh >= 300
+        assert 0.40 <= (ww / wh) <= 2.50
+
+        out_tall = await model40.prepare_request(_req(images=[_real_png(100, 400)]))
+        tw, th = _image_size(out_tall.images[0])
+        assert tw >= 300 and th >= 300
+        assert 0.40 <= (tw / th) <= 2.50
+
+        # 3) 合法图片：尺寸不变
+        out_ok = await model45.prepare_request(_req(images=[_real_png(640, 360)]))
+        assert _image_size(out_ok.images[0]) == (640, 360)
+
+    asyncio.run(_go())
+

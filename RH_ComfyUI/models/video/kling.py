@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import ClassVar
+
+from gsuid_core.logger import logger
 
 from ..bridge import VideoPipelineModel
 from ...core.base.errors import ValidationError
@@ -193,6 +196,22 @@ class _KlingVideo(VideoPipelineModel):
     def validate(self, request: GenerationRequest) -> None:
         super().validate(request)
         prepare(self.name, request)
+
+    async def prepare_request(self, request: GenerationRequest) -> GenerationRequest:
+        """参考图提交前自动兜底：短边不足 300px 等比放大，宽高比超出 2:5–5:2 补白边。"""
+        request = await super().prepare_request(request)
+        if not request.images:
+            return request
+        from ...utils.image_process import prepare_seedance_image_bytes_async
+
+        prepared = await asyncio.gather(*[prepare_seedance_image_bytes_async(raw) for raw in request.images])
+        out_images: list[bytes] = []
+        for data, info in prepared:
+            if info:
+                logger.info(f"[{self.display_name}] 参考图预处理: {info}")
+            out_images.append(data)
+        request.images = out_images
+        return request
 
     def estimate_cost(self, request: GenerationRequest) -> int:
         return cny_to_points(prepare(self.name, request, for_estimate=True).yuan)
