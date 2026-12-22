@@ -177,8 +177,21 @@ def _is_seedance25_model(model: str | None) -> bool:
     return "seedance-2-5" in m or "seedance-2.5" in m or m.endswith("seedance2.5")
 
 
+def _is_seedance26_model(model: str | None) -> bool:
+    """识别 2.6 系列 vendor model id(含 2.6 / 2.6-flash,ark 日期编码 / 网关点分 / host 名)。"""
+    if not model:
+        return False
+    m = model.strip().lower()
+    return "seedance-2-6" in m or "seedance-2.6" in m or "seedance2.6" in m
+
+
+def _supports_omni_reference_task_type(model: str | None) -> bool:
+    """2.5 与 2.6 系列均支持官方 omni_reference_task_type 字段。"""
+    return _is_seedance25_model(model) or _is_seedance26_model(model)
+
+
 def _is_seedance2_family(model: str | None) -> bool:
-    """识别 Seedance 2.x(含 2.0 / Fast / Mini / 2.5)。官方 2.x 均不支持 camera_fixed。"""
+    """识别 Seedance 2.x(含 2.0 / Fast / Mini / 2.5 / 2.6)。官方 2.x 均不支持 camera_fixed。"""
     if not model:
         return False
     m = model.strip().lower()
@@ -245,12 +258,12 @@ def apply_omni_reference_task_type(
     spec: VideoGenSpec,
     model: Optional[str],
 ) -> None:
-    """2.5 官方字段,与 duration 同级。2.0 不写(上游不认识)。
+    """2.5 / 2.6 官方字段,与 duration 同级。2.0 不写(上游不认识)。
 
     仅 MULTIMODAL / VIDEO_EDIT / VIDEO_EXTEND 写入;文生、首帧、首尾帧禁止。
     显式 spec.omni_reference_task_type 优先;否则按 shape 回填 edit/extend/reference。
     """
-    if not _is_seedance25_model(model):
+    if not _supports_omni_reference_task_type(model):
         return
     if spec.shape not in _OMNI_REF_SHAPES:
         return
@@ -356,33 +369,34 @@ class ArkSeedanceProvider(ContentArrayMixin, SeedanceProvider):
             user_message=str(msg),
         )
 
-    async def render_create(
+    async def build_create_body(
         self,
         spec: VideoGenSpec,
         *,
         model: Optional[str],
-    ) -> tuple[str, str, dict[str, str], dict[str, Any]]:
+    ) -> dict[str, Any]:
+        """构造 Seedance / ARK 官方创建任务请求体(供原生 ARK 与透传子类复用)。"""
         draft_id = draft_task_id_from_params(spec.params)
         if draft_id and _is_seedance25_model(model):
-            body = build_seedance25_final_body(spec, model=model, draft_id=draft_id)
-            return "POST", f"{self.base_url}{self._endpoint}", self._create_headers(), body
+            return build_seedance25_final_body(spec, model=model, draft_id=draft_id)
         content = await self._build_content(spec)
         body: dict[str, Any] = {"content": content}
         if model:
             body["model"] = model
         if spec.ratio is not None:
             body["ratio"] = spec.ratio
-        # duration=-1 必须原样透传(2.5 自动时长);0/None 不写
+        # duration=-1 必须原样透传(2.5/2.6 自动时长);0/None 不写
         if spec.duration is not None and int(spec.duration) != 0:
             body["duration"] = int(spec.duration)
         if spec.resolution is not None:
-            body["resolution"] = spec.resolution
+            body["resolution"] = spec.resolution.strip().lower()
         if spec.seed is not None:
             body["seed"] = spec.seed
         if spec.generate_audio:
             body["generate_audio"] = True
-        if not spec.watermark:
-            body["watermark"] = False
+        elif _is_seedance2_family(model):
+            body["generate_audio"] = False
+        body["watermark"] = bool(spec.watermark)
         # camera_fixed 仅 1.x;2.x 写入会 400 InvalidParameter
         if spec.camera_fixed and not _is_seedance2_family(model):
             body["camera_fixed"] = True
@@ -390,23 +404,46 @@ class ArkSeedanceProvider(ContentArrayMixin, SeedanceProvider):
             body["return_last_frame"] = True
         if spec.service_tier and spec.service_tier != "default":
             body["service_tier"] = spec.service_tier
-        # Seedance 2.5: mp4 / mov;其它系列忽略(上游不认识会报错,仅非空且非默认 mp4 时写)
+        # Seedance 2.5 / 2.6: mp4 / mov;其它系列忽略(仅非空且非默认 mp4 时写)
         out_fmt = (spec.output_format or "").strip().lower()
         if out_fmt and out_fmt != "mp4":
             body["output_format"] = out_fmt
         apply_omni_reference_task_type(body, spec, model)
-        # 2.5 样片必须是 JSON true;其它模型保持调用方原值(1.5 的 draft 语义不同)
+        # 2.5 样片必须是 JSON true;2.6 不支持 draft;其它模型保持调用方原值
         if _is_seedance25_model(model) and is_draft_flag(spec.params):
             body["draft"] = True
             body["resolution"] = "480p"
-        elif "draft" in spec.params and spec.params["draft"] is not None:
+        elif not _is_seedance26_model(model) and "draft" in spec.params and spec.params["draft"] is not None:
             body["draft"] = spec.params["draft"]
-        cb = spec.params.get("callback_url")
-        if cb:
-            body["callback_url"] = cb
-        exec_exp = spec.params.get("execution_expires_after")
-        if exec_exp is not None:
-            body["execution_expires_after"] = exec_exp
+        if "callback_url" in spec.params:
+            cb = spec.params["callback_url"]
+            if isinstance(cb, str) and cb:
+                body["callback_url"] = cb
+        if "execution_expires_after" in spec.params:
+            exec_exp = spec.params["execution_expires_after"]
+            if exec_exp is not None:
+                body["execution_expires_after"] = exec_exp
+        if "priority" in spec.params:
+            raw_pri = spec.params["priority"]
+            if isinstance(raw_pri, int) and not isinstance(raw_pri, bool) and 0 <= raw_pri <= 9:
+                body["priority"] = raw_pri
+        if "safety_identifier" in spec.params:
+            raw_sid = spec.params["safety_identifier"]
+            if isinstance(raw_sid, str) and raw_sid.strip():
+                body["safety_identifier"] = raw_sid.strip()
+        if "tools" in spec.params and isinstance(spec.params["tools"], list) and spec.params["tools"]:
+            body["tools"] = spec.params["tools"]
+        elif "web_search" in spec.params and spec.params["web_search"] is True:
+            body["tools"] = [{"type": "web_search"}]
+        return body
+
+    async def render_create(
+        self,
+        spec: VideoGenSpec,
+        *,
+        model: Optional[str],
+    ) -> tuple[str, str, dict[str, str], dict[str, Any]]:
+        body = await self.build_create_body(spec, model=model)
         return "POST", f"{self.base_url}{self._endpoint}", self._create_headers(), body
 
     def parse_create(self, resp_json: dict[str, Any]) -> str:

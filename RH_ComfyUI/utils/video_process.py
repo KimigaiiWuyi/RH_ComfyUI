@@ -66,12 +66,20 @@ def is_seedance25_vendor_model(model: Optional[str]) -> bool:
     if not model:
         return False
     m = model.strip().lower()
-    return "seedance-2-5" in m or "seedance-2.5" in m or m.endswith("seedance2.5")
+    return "seedance-2-5" in m or "seedance-2.5" in m or "seedance2.5" in m
+
+
+def is_seedance26_vendor_model(model: Optional[str]) -> bool:
+    """识别 2.6 系列 vendor id(含 2.6 / 2.6-flash,ark 日期编码 / 网关点分 / host 名)。"""
+    if not model:
+        return False
+    m = model.strip().lower()
+    return "seedance-2-6" in m or "seedance-2.6" in m or "seedance2.6" in m
 
 
 def seedance_ref_video_clamp_for_vendor(model: Optional[str]) -> RefVideoClampSpec:
-    """Seedance 2.0=15s;2.5=30s。像素下限两代共用。"""
-    if is_seedance25_vendor_model(model):
+    """Seedance 2.0=15s;2.5/2.6=30s。像素下限两代共用。"""
+    if is_seedance25_vendor_model(model) or is_seedance26_vendor_model(model):
         return RefVideoClampSpec(
             max_s=30.0,
             trim_target_s=29.5,
@@ -549,6 +557,7 @@ __all__ = [
     "ffmpeg_semaphore",
     "ffmpeg_thread_count",
     "is_seedance25_vendor_model",
+    "is_seedance26_vendor_model",
     "seedance_ref_video_clamp_for_vendor",
     "current_ref_video_clamp",
     "use_ref_video_clamp",

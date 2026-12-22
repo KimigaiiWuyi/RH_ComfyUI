@@ -41,12 +41,28 @@
     例:720p 16:9 5s 无输入 → 108000 tokens × 46 元/M = 4.97 元 = 497 积分
     与 2.5 同一 token 公式,费率更低;不支持 1080p 与样片/成片。
 
+  doubao-seedance-2.6 (720p/1080p/4K,无 480p,时长 4~30s 或 -1):
+    720p:  无输入 70 元/M,有输入 42 元/M
+    1080p: 无输入 77 元/M,有输入 46 元/M
+    4K:    无输入 31 元/M,有输入 19 元/M
+    例:720p 5s 无输入=756, 1080p=1871, 4K=3013;
+       +2~4s 输入:720p=816, 1080p=2012, 4K=3324;
+       +30s 输入:720p=3175, 1080p=7825, 4K=12928。
+
+  doubao-seedance-2.6-flash (仅 720p/1080p,无 480p/4K,时长 4~30s 或 -1):
+    720p:  无输入 28 元/M,有输入 17 元/M
+    1080p: 无输入 25 元/M,有输入 15 元/M
+    例:720p 5s 无输入=302, 1080p=608;
+       +2~4s 输入:720p=330, 1080p=656;
+       +30s 输入:720p=1285, 1080p=2552。
+
 point_cost 仅作兜底。
 """
 
 from __future__ import annotations
 
 from typing import Any, Optional
+from collections.abc import Sequence
 
 # ── 计费常量 ──
 
@@ -104,6 +120,50 @@ _SEEDANCE25_RATES = {
 _SEEDANCE25_FLASH_RATES = {
     "480p": (46.00, 28.00),
     "720p": (46.00, 28.00),
+}
+
+# ── Seedance 2.6 费率(元/M tokens,720p / 1080p / 4K;无 480p) ──
+
+_SEEDANCE26_RATES: dict[str, tuple[float, float]] = {
+    "720p": (70.00, 42.00),
+    "1080p": (77.00, 46.00),
+    "4k": (31.00, 19.00),
+    "4K": (31.00, 19.00),
+}
+
+# ── Seedance 2.6 Flash 费率(元/M tokens,仅 720p / 1080p;无 480p / 4K) ──
+
+_SEEDANCE26_FLASH_RATES: dict[str, tuple[float, float]] = {
+    "720p": (28.00, 17.00),
+    "1080p": (25.00, 15.00),
+}
+
+# 官方 2.6/2.5 像素表(宽, 高),24fps;未传具体比例或 adaptive 时走 16:9
+_SEEDANCE26_RATIO_PIXELS: dict[str, dict[str, tuple[int, int]]] = {
+    "720p": {
+        "16:9": (1280, 720),
+        "4:3": (1112, 834),
+        "1:1": (960, 960),
+        "3:4": (834, 1112),
+        "9:16": (720, 1280),
+        "21:9": (1470, 630),
+    },
+    "1080p": {
+        "16:9": (1920, 1080),
+        "4:3": (1664, 1248),
+        "1:1": (1440, 1440),
+        "3:4": (1248, 1664),
+        "9:16": (1080, 1920),
+        "21:9": (2206, 946),
+    },
+    "4k": {
+        "16:9": (3840, 2160),
+        "4:3": (3326, 2494),
+        "1:1": (2880, 2880),
+        "3:4": (2494, 3326),
+        "9:16": (2160, 3840),
+        "21:9": (4398, 1886),
+    },
 }
 
 # duration=-1 且无法解析输入时长时的代理输出秒数
@@ -170,7 +230,7 @@ def _get_resolution_spec(resolution: str) -> tuple[int, int, int]:
     return _RESOLUTION_SPECS.get(resolution, _RESOLUTION_SPECS["720p"])
 
 
-def _has_input_video(video_refs: Optional[list]) -> bool:
+def _has_input_video(video_refs: Optional[Sequence[object]]) -> bool:
     """判断是否包含输入视频。"""
     return bool(video_refs) and len(video_refs) > 0
 
@@ -238,7 +298,7 @@ def input_video_duration_from_params(params: Optional[dict[str, Any]]) -> Option
 
 
 def resolve_input_video_duration(
-    video_refs: Optional[list] = None,
+    video_refs: Optional[Sequence[object]] = None,
     *,
     input_video_duration: Optional[float] = None,
 ) -> float:
@@ -393,6 +453,77 @@ def estimate_seedance25_flash_points(
     return _tokens_to_points(tokens, rate_yuan)
 
 
+def _norm_seedance26_resolution(resolution: str, *, allow_4k: bool) -> str:
+    """将 2.6 / 2.6 Flash 分辨率归一到合法档位;非法值(如 480p)回落 720p。"""
+    norm = resolution.strip().lower() if isinstance(resolution, str) else ""
+    if norm == "1080p":
+        return "1080p"
+    if allow_4k and norm == "4k":
+        return "4k"
+    return "720p"
+
+
+def _seedance26_resolution_spec(resolution: str, ratio: str | None = None) -> tuple[int, int, int]:
+    """按官方 2.6 分辨率 × 宽高比表返回 (宽, 高, 24fps)。"""
+    res_map = _SEEDANCE26_RATIO_PIXELS[resolution] if resolution in _SEEDANCE26_RATIO_PIXELS else None
+    if res_map is not None and isinstance(ratio, str):
+        r = ratio.strip().lower()
+        if r in res_map:
+            w, h = res_map[r]
+            return (w, h, 24)
+    return _get_resolution_spec(resolution)
+
+
+def estimate_seedance26_points(
+    resolution: str,
+    output_duration: float,
+    video_refs: Optional[Sequence[object]] = None,
+    *,
+    input_video_duration: Optional[float] = None,
+    ratio: Optional[str] = None,
+) -> int:
+    """Seedance 2.6 估算积分(720p/1080p/4K,无 480p;时长 4~30 或 -1)。"""
+    norm_res = _norm_seedance26_resolution(resolution, allow_4k=True)
+    in_dur = resolve_input_video_duration(video_refs, input_video_duration=input_video_duration)
+    has_input = in_dur > 0 or _has_input_video(video_refs)
+
+    dur = float(output_duration)
+    if dur < 0:
+        dur = in_dur if in_dur > 0 else _SEEDANCE25_AUTO_DURATION
+
+    width, height, fps = _seedance26_resolution_spec(norm_res, ratio)
+    tokens = _calculate_tokens(_token_input_duration(in_dur, has_input), dur, width, height, fps)
+    rate = _SEEDANCE26_RATES[norm_res]
+    rate_yuan = rate[1] if has_input else rate[0]
+
+    return _tokens_to_points(tokens, rate_yuan)
+
+
+def estimate_seedance26_flash_points(
+    resolution: str,
+    output_duration: float,
+    video_refs: Optional[Sequence[object]] = None,
+    *,
+    input_video_duration: Optional[float] = None,
+    ratio: Optional[str] = None,
+) -> int:
+    """Seedance 2.6 Flash 估算积分(仅 720p/1080p;时长 4~30 或 -1)。"""
+    norm_res = _norm_seedance26_resolution(resolution, allow_4k=False)
+    in_dur = resolve_input_video_duration(video_refs, input_video_duration=input_video_duration)
+    has_input = in_dur > 0 or _has_input_video(video_refs)
+
+    dur = float(output_duration)
+    if dur < 0:
+        dur = in_dur if in_dur > 0 else _SEEDANCE25_AUTO_DURATION
+
+    width, height, fps = _seedance26_resolution_spec(norm_res, ratio)
+    tokens = _calculate_tokens(_token_input_duration(in_dur, has_input), dur, width, height, fps)
+    rate = _SEEDANCE26_FLASH_RATES[norm_res]
+    rate_yuan = rate[1] if has_input else rate[0]
+
+    return _tokens_to_points(tokens, rate_yuan)
+
+
 def estimate_seedance15_pro_points(
     resolution: str,
     output_duration: float,
@@ -473,7 +604,7 @@ def extract_usage_tokens(usage: Optional[dict[str, Any]]) -> Optional[int]:
 
 
 def _has_input_bits(
-    video_refs: Optional[list],
+    video_refs: Optional[Sequence[object]],
     input_video_duration: Optional[float],
 ) -> bool:
     in_dur = resolve_input_video_duration(video_refs, input_video_duration=input_video_duration)
@@ -552,7 +683,7 @@ def _settle_family_points(
     usage: Optional[dict[str, Any]],
     resolution: str,
     rates: dict,
-    video_refs: Optional[list],
+    video_refs: Optional[Sequence[object]],
     input_video_duration: Optional[float],
     output_duration: Optional[float],
     *,
@@ -664,6 +795,48 @@ def settle_seedance25_flash_points(
     )
 
 
+def settle_seedance26_points(
+    usage: Optional[dict[str, Any]],
+    resolution: str,
+    video_refs: Optional[Sequence[object]] = None,
+    *,
+    input_video_duration: Optional[float] = None,
+    output_duration: Optional[float] = None,
+) -> Optional[int]:
+    """Seedance 2.6 后结算:供应商 token × 720p/1080p/4K 档费率。"""
+    norm_res = _norm_seedance26_resolution(resolution, allow_4k=True)
+    return _settle_family_points(
+        usage,
+        norm_res,
+        _SEEDANCE26_RATES,
+        video_refs,
+        input_video_duration,
+        output_duration,
+        default_key="720p",
+    )
+
+
+def settle_seedance26_flash_points(
+    usage: Optional[dict[str, Any]],
+    resolution: str,
+    video_refs: Optional[Sequence[object]] = None,
+    *,
+    input_video_duration: Optional[float] = None,
+    output_duration: Optional[float] = None,
+) -> Optional[int]:
+    """Seedance 2.6 Flash 后结算:供应商 token × 720p/1080p 档费率。"""
+    norm_res = _norm_seedance26_resolution(resolution, allow_4k=False)
+    return _settle_family_points(
+        usage,
+        norm_res,
+        _SEEDANCE26_FLASH_RATES,
+        video_refs,
+        input_video_duration,
+        output_duration,
+        default_key="720p",
+    )
+
+
 def settle_seedance15_pro_points(
     usage: Optional[dict[str, Any]],
     resolution: str,
@@ -694,6 +867,8 @@ __all__ = [
     "estimate_seedance2_mini_points",
     "estimate_seedance25_points",
     "estimate_seedance25_flash_points",
+    "estimate_seedance26_points",
+    "estimate_seedance26_flash_points",
     "estimate_seedance15_pro_points",
     "estimate_seedance10_pro_points",
     "extract_usage_tokens",
@@ -705,6 +880,8 @@ __all__ = [
     "settle_seedance2_mini_points",
     "settle_seedance25_points",
     "settle_seedance25_flash_points",
+    "settle_seedance26_points",
+    "settle_seedance26_flash_points",
     "settle_seedance15_pro_points",
     "settle_seedance10_pro_points",
     "resolve_input_video_duration",
@@ -720,6 +897,8 @@ __all__ = [
     "_SEEDANCE2_MINI_RATES",
     "_SEEDANCE25_RATES",
     "_SEEDANCE25_FLASH_RATES",
+    "_SEEDANCE26_RATES",
+    "_SEEDANCE26_FLASH_RATES",
     "_SEEDANCE25_AUTO_DURATION",
     "_SEEDANCE15_PRO_WITH_AUDIO",
     "_SEEDANCE15_PRO_WITHOUT_AUDIO",

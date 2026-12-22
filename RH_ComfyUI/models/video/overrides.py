@@ -780,6 +780,127 @@ class Seedance25FlashVideoModel(Seedance25VideoModel):
         super().validate(request)
 
 
+class Seedance26VideoModel(Seedance25VideoModel):
+    """Seedance 2.6:高动态表现、画面美感与指令遵循全面增强(doubao-seedance-2-6-261215)
+
+    相对 2.5 的协议差异:
+      - 分辨率 720p(8bit) / 1080p(10bit) / 4k(10bit),不支持 480p
+      - 不支持样片 / 成片(draft / draft_task_id 仅 2.5)
+      - 视频编辑任务须 ratio=adaptive 且 duration=-1
+      - 支持联网搜索(web_search)与 priority(0~9) / safety_identifier
+    """
+
+    def __init__(self, node: NodeDef) -> None:
+        super().__init__(node)
+        self.supported_resolutions = ["720p", "1080p", "4k"]
+        self.card = ModelCard(
+            description=node.description
+            or "字节跳动 Seedance 2.6:高动态表现、画面美感与指令遵循全面增强,支持 720p/1080p/4K 与 30 秒直出",
+            strengths=[
+                "高动态表现、画面美感与指令遵循全面增强",
+                "720p(8bit) / 1080p(10bit) / 4K(10bit) 输出",
+                "最长 30 秒连贯直出",
+                "最多 50 个多模态参考(图 30 + 视频 10 + 音频 10,支持仅音频)",
+                "视频编辑 / 视频延长 / mp4 与 mov 输出 / 联网搜索",
+            ],
+            categories=["短视频", "长镜头", "多素材合成", "视频编辑", "视频延长"],
+            weaknesses=[
+                "不支持 480p 分辨率",
+                "不支持样片 / 成片(draft 仅 Seedance 2.5)",
+                "不支持 camera_fixed(固定镜头;官方仅 Seedance 1.x)",
+                "编辑须 ratio=adaptive 且 duration=-1;延长/首帧·首尾帧须 ratio=adaptive",
+                "4K 并发限流严格(最大并发 1)且积分消耗高",
+            ],
+            sample_prompts=[
+                "一镜到底,主角穿黑色大衣依次穿过六个不同色调的房间,30 秒长镜头",
+                "编辑视频1:把背景换成海边日落",
+                "向后延长视频1,接上镜头运动与画面氛围",
+            ],
+            languages=["zh", "en", "es", "id", "ms", "th", "ar", "pt", "vi", "ja", "ko"],
+            speed_hint="slow",
+        )
+
+    def validate(self, request: GenerationRequest) -> None:
+        params = request.params if isinstance(request.params, dict) else {}
+        if is_draft_flag(params) or draft_task_id_from_request(request):
+            raise ValidationError(f"{self.display_name} 不支持样片或成片(draft 仅 Seedance 2.5 可用)")
+
+        if isinstance(request.resolution, str) and request.resolution.strip():
+            request.resolution = request.resolution.strip().lower()
+        if "resolution" in params:
+            raw_res = params["resolution"]
+            if isinstance(raw_res, str) and raw_res.strip():
+                params["resolution"] = raw_res.strip().lower()
+
+        res = _seedance_resolution(request)
+        if res and res not in self.supported_resolutions:
+            allowed = ", ".join(self.supported_resolutions)
+            raise ValidationError(f"{self.display_name} 不支持分辨率 {res},可选: {allowed}")
+
+        super().validate(request)
+
+        from ...utils.backends.seedance.classify import resolve_request_omni_hint, resolve_request_task_mode
+
+        task_mode = resolve_request_task_mode(request)
+        omni_hint = resolve_request_omni_hint(request)
+        if (task_mode == "edit" or omni_hint == "edit") and request.duration is not None and request.duration != -1:
+            raise ValidationError(
+                f"{self.display_name} 在视频编辑任务下须使用 duration=-1(自动匹配待编辑视频时长),"
+                f"当前 {request.duration}"
+            )
+
+        if "priority" in params and params["priority"] is not None:
+            raw_pri = params["priority"]
+            if isinstance(raw_pri, bool) or not isinstance(raw_pri, int) or not (0 <= raw_pri <= 9):
+                raise ValidationError(f"{self.display_name} 的 priority 须为 0~9 整数,当前 {raw_pri!r}")
+
+        if "safety_identifier" in params and params["safety_identifier"] is not None:
+            raw_sid = params["safety_identifier"]
+            if not isinstance(raw_sid, str) or len(raw_sid.strip()) > 64:
+                raise ValidationError(f"{self.display_name} 的 safety_identifier 须为不超过 64 字符的字符串")
+
+
+class Seedance26FlashVideoModel(Seedance26VideoModel):
+    """Seedance 2.6 Flash:支持 720p 与 1080p 的高速低价档(doubao-seedance-2-6-flash-261215)
+
+    与 seedance2.6 的差异:
+      - 分辨率仅 720p / 1080p(无 480p、无 4K)
+      - 速度更快、价格更低(720p 28/17 元/M, 1080p 25/15 元/M)
+      - 多模态参考上限对齐 Flash 档 20(图 10 + 视频 5 + 音频 5)
+    """
+
+    MAX_IMAGES = 10
+    MAX_VIDEOS = 5
+    MAX_AUDIOS = 5
+    MAX_REFERENCE_TOTAL = 20
+
+    def __init__(self, node: NodeDef) -> None:
+        super().__init__(node)
+        self.supported_resolutions = ["720p", "1080p"]
+        self.card = ModelCard(
+            description=node.description or "字节跳动 Seedance 2.6 Flash:支持 720p 和 1080p,又快又省",
+            strengths=[
+                "支持 720p 与 1080p 两档分辨率,速度更快、价格更低",
+                "最长 30 秒连贯直出",
+                "最多 20 个多模态参考(图 10 + 视频 5 + 音频 5,支持仅音频)",
+                "视频编辑 / 视频延长 / mp4 与 mov 输出",
+            ],
+            categories=["短视频", "长镜头", "多素材合成", "视频编辑", "视频延长"],
+            weaknesses=[
+                "不支持 480p 与 4K 分辨率",
+                "不支持样片 / 成片(draft 仅 Seedance 2.5)",
+                "不支持 camera_fixed(固定镜头;官方仅 Seedance 1.x)",
+                "编辑须 ratio=adaptive 且 duration=-1;延长/首帧·首尾帧须 ratio=adaptive",
+            ],
+            sample_prompts=[
+                "图片1为主角,在草原上奔跑 15 秒镜头",
+                "编辑视频1:把背景换成海边日落",
+            ],
+            languages=["zh", "en", "es", "id", "ms", "th", "ar", "pt", "vi", "ja", "ko"],
+            speed_hint="fast",
+        )
+
+
 class Wan22VideoModel(VideoPipelineModel):
     """Wan 2.2:仅支持 首帧 + 尾帧 两类图,无音视频参考,无有声,≤720p(像素积)
 

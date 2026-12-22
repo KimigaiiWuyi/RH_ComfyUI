@@ -8,12 +8,16 @@ from .overrides import (
     MiniMaxH3VideoModel,
     HappyHorseVideoModel,
     Seedance25VideoModel,
+    Seedance26VideoModel,
+    Seedance26FlashVideoModel,
 )
 
 __all__ = [
     "ALL_MODELS",
     "SeedanceVideoModel",
     "Seedance25VideoModel",
+    "Seedance26VideoModel",
+    "Seedance26FlashVideoModel",
     "Wan22VideoModel",
     "Wan30VideoModel",
     "HappyHorseVideoModel",

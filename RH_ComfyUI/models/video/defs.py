@@ -20,7 +20,9 @@ from .overrides import (
     GeminiOmniVideoModel,
     HappyHorseVideoModel,
     Seedance25VideoModel,
+    Seedance26VideoModel,
     Seedance25FlashVideoModel,
+    Seedance26FlashVideoModel,
 )
 from ...core.base.video import VideoTaskShape
 from ...core.base.errors import ValidationError
@@ -38,8 +40,10 @@ from ...utils.mappers.seedance_billing import (
     resolution_from_usage,
     settle_seedance2_points,
     settle_seedance25_points,
+    settle_seedance26_points,
     estimate_seedance2_points,
     estimate_seedance25_points,
+    estimate_seedance26_points,
     output_duration_from_usage,
     settle_seedance2_fast_points,
     settle_seedance2_mini_points,
@@ -48,7 +52,9 @@ from ...utils.mappers.seedance_billing import (
     estimate_seedance2_mini_points,
     estimate_seedance15_pro_points,
     settle_seedance25_flash_points,
+    settle_seedance26_flash_points,
     estimate_seedance25_flash_points,
+    estimate_seedance26_flash_points,
     input_video_duration_from_params,
 )
 from ...utils.backends.seedance.classify import resolve_request_frame_mode
@@ -859,6 +865,307 @@ class Seedance25FlashDef(Seedance25FlashVideoModel):
             return bindings
         bindings.append(fal_binding("seedance2.5_flash"))
         return bindings
+
+
+def _seedance26_req_resolution(request: GenerationRequest, default: str = "720p") -> str:
+    params = request.params if isinstance(request.params, dict) else {}
+    if "resolution" in params:
+        raw = params["resolution"]
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip().lower()
+    if isinstance(request.resolution, str) and request.resolution.strip():
+        return request.resolution.strip().lower()
+    return default
+
+
+def _seedance26_req_duration(request: GenerationRequest, default: float = 5.0) -> float:
+    params = request.params if isinstance(request.params, dict) else {}
+    raw: object = request.duration
+    if raw is None and "duration" in params:
+        raw = params["duration"]
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        return float(raw)
+    return default
+
+
+def _seedance26_req_ratio(request: GenerationRequest) -> str | None:
+    params = request.params if isinstance(request.params, dict) else {}
+    if "ratio" in params:
+        raw = params["ratio"]
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip()
+    if isinstance(request.ratio, str) and request.ratio.strip():
+        return request.ratio.strip()
+    return None
+
+
+class Seedance26Def(Seedance26VideoModel):
+    """Seedance 2.6 — 火山方舟 doubao-seedance-2-6-261215
+
+    高动态表现、画面美感与指令遵循全面增强;凭证复用 Seedance_apikey_ark。
+    能力差异(相对 2.5):
+      - 分辨率 720p(8bit) / 1080p(10bit) / 4k(10bit),不支持 480p
+      - 不支持样片 / 成片(draft 仅 Seedance 2.5)
+      - 输出时长 4~30 秒或 -1(编辑必须 -1);多模态参考上限 50(图 30 + 视频 10 + 音频 10)
+      - 支持 mp4 / mov 输出与联网搜索(web_search)
+    """
+
+    def __init__(self) -> None:
+        super().__init__(self.node_def())
+
+    @staticmethod
+    def node_def() -> NodeDef:
+        base = Seedance25Def.node_def()
+        inputs = dict(base.inputs)
+        # 2.6 不支持样片/成片,亦无官方 seed 端口
+        inputs.pop("draft", None)
+        inputs.pop("draft_task_id", None)
+        inputs.pop("seed", None)
+        inputs["prompt"] = PortSpec(
+            type=PortType.TEXT,
+            required=False,
+            title="提示词",
+            description=(
+                '视频生成提示词。多模态可用 "图片1"/"视频1"/"音频1" 代号引用素材;'
+                "编辑/延长任务避免误用对方关键词以免触发错误任务类型。"
+            ),
+        )
+        inputs["task_mode"] = PortSpec(
+            type=PortType.ENUM,
+            default="auto",
+            values=["auto", "edit", "extend"],
+            title="任务类型",
+            description=(
+                "任务类型:\n"
+                "  - auto: 按输入自动 文生/图生/首尾帧/多模态\n"
+                "  - edit: 视频编辑(需参考视频;ratio 须 adaptive,duration 须 -1)\n"
+                "  - extend: 视频延长(需参考视频;ratio 须 adaptive)"
+            ),
+        )
+        inputs["resolution"] = PortSpec(
+            type=PortType.ENUM,
+            default="720p",
+            values=["720p", "1080p", "4k"],
+            title="分辨率",
+            description="视频分辨率(2.6 支持 720p 8bit / 1080p 10bit / 4k 10bit,无 480p)",
+        )
+        inputs["output_format"] = PortSpec(
+            type=PortType.ENUM,
+            default="mp4",
+            values=["mp4", "mov"],
+            title="输出格式",
+            description="输出视频容器格式(2.6 支持 mp4 / mov)",
+        )
+        inputs["omni_reference_task_type"] = PortSpec(
+            type=PortType.ENUM,
+            default="reference",
+            values=["reference", "edit", "extend"],
+            title="任务类型引导",
+            description=(
+                "官方 omni_reference_task_type(与 duration 同级,仅 2.5/2.6 多模态参考):\n"
+                "  - reference: 多参考生成(同步校验;默认)\n"
+                "  - edit: 视频编辑(须与 task_mode=edit 一致,duration=-1)\n"
+                "  - extend: 视频延长(须与 task_mode=extend 一致)\n"
+                "不传 auto。文生 / 首帧 / 首尾帧不得写入(上游 TaskTypeConstraint)。"
+            ),
+        )
+        inputs["web_search"] = PortSpec(
+            type=PortType.BOOLEAN,
+            default=False,
+            title="联网搜索",
+            description="开启联网搜索工具(tools=[{type: web_search}]),按需检索实时信息提升时效性",
+        )
+        return NodeDef(
+            name="seedance2.6",
+            display_name="Seedance 2.6",
+            task_type=TaskType("video"),
+            backend="seedance",
+            # 静态兜底 = 720p 5s 无输入视频(官方示例 7.56 元 = 756 积分)
+            point_cost=756,
+            description="旗舰版，高动态与指令遵循增强，支持 720p/1080p/4K，最长 30 秒",
+            knowledge_content=(
+                "字节跳动 Seedance 2.6(Model ID: doubao-seedance-2-6-261215)。"
+                "\n"
+                "在 2.5 基础上全面增强高动态表现、画面美感与指令遵循;凭证复用火山方舟 Ark Key。"
+                "\n"
+                "任务形态(task_mode):"
+                "\n"
+                "  - auto(默认): 按输入自动 文生/图生/首尾帧/多模态"
+                "\n"
+                "  - edit: 视频编辑(需 4~30s 参考视频;ratio 须 adaptive, duration 须 -1)"
+                "\n"
+                "  - extend: 视频延长(需参考视频;ratio 须 adaptive)"
+                "\n"
+                "多图角色(frame_mode):auto / first_last / reference。"
+                "\n"
+                "优势:720p(8bit) / 1080p(10bit) / 4K(10bit)、最长 30 秒连贯直出、"
+                "50 个多模态参考(图 30 + 视频 10 + 音频 10,支持仅音频)、mp4/mov 输出、联网搜索。"
+                "\n"
+                "限制:无 480p;不支持样片/成片(draft 仅 2.5);不支持 camera_fixed(仅 1.x);"
+                "\n"
+                "编辑/延长/首帧·首尾帧须 ratio=adaptive,编辑须 duration=-1。"
+                "\n"
+                "支持时长:4~30 秒或 -1 自动。"
+                "\n"
+            ),
+            requirements=["seedance_apikey"],
+            backend_model="doubao-seedance-2-6-261215",
+            backend_models={"ark": "doubao-seedance-2-6-261215"},
+            mode="declarative",
+            inputs=inputs,
+            outputs=dict(base.outputs),
+            capabilities=CapabilityManifest(
+                supported_tasks=["video"],
+                mode="async_poll",
+                priority=94,
+            ),
+        )
+
+    def estimate_cost(self, request: GenerationRequest) -> int:
+        """动态计费:720p(70/42) / 1080p(77/46) / 4K(31/19) 元/M token。"""
+        return estimate_seedance26_points(
+            _seedance26_req_resolution(request),
+            _seedance26_req_duration(request),
+            video_refs=request.video_refs,
+            input_video_duration=input_video_duration_from_params(request.params),
+            ratio=_seedance26_req_ratio(request),
+        )
+
+    def settle_cost(self, request: GenerationRequest, usage: dict[str, Any]) -> Optional[int]:
+        fallback = _seedance26_req_resolution(request)
+        resolution = resolution_from_usage(usage) or fallback
+        return settle_seedance26_points(
+            usage,
+            str(resolution),
+            video_refs=request.video_refs,
+            input_video_duration=input_video_duration_from_params(request.params),
+            output_duration=_settle_output_duration(request, usage),
+        )
+
+    def point_range(self) -> tuple[int, int]:
+        """积分范围:最小(720p + 4s + 无输入) ~ 最大(4K + 30s + 输入 30s)。"""
+        candidates: list[int] = []
+        for res in ("720p", "1080p", "4k"):
+            for dur in (4, 30):
+                candidates.append(estimate_seedance26_points(res, dur, video_refs=None))
+                candidates.append(estimate_seedance26_points(res, dur, input_video_duration=30.0))
+        return (min(candidates), max(candidates))
+
+
+class Seedance26FlashDef(Seedance26FlashVideoModel):
+    """Seedance 2.6 Flash — 火山方舟 doubao-seedance-2-6-flash-261215
+
+    支持 720p 与 1080p 两档分辨率,速度更快、价格更低;凭证复用 Seedance_apikey_ark。
+    """
+
+    def __init__(self) -> None:
+        super().__init__(self.node_def())
+
+    @staticmethod
+    def node_def() -> NodeDef:
+        base = Seedance26Def.node_def()
+        inputs = dict(base.inputs)
+        inputs["images"] = PortSpec(
+            type=PortType.LIST,
+            min_items=0,
+            max_items=10,
+            item_type=PortType.IMAGE,
+            title="参考图片",
+            description="参考图片(最多 10 张):0 张=文生 / 1 张=首帧 / 2 张=首尾帧 / 更多=参考",
+        )
+        inputs["video_refs"] = PortSpec(
+            type=PortType.LIST,
+            max_items=5,
+            item_type=PortType.VIDEO,
+            title="参考视频",
+            description='参考视频(最多 5 段),prompt 中用 "视频1/视频2/..." 引用;编辑/延长必需',
+        )
+        inputs["audio_refs"] = PortSpec(
+            type=PortType.LIST,
+            max_items=5,
+            item_type=PortType.AUDIO,
+            title="参考音频",
+            description='参考音频(最多 5 段),prompt 中用 "音频1/音频2/..." 引用',
+        )
+        inputs["resolution"] = PortSpec(
+            type=PortType.ENUM,
+            default="720p",
+            values=["720p", "1080p"],
+            title="分辨率",
+            description="视频分辨率(2.6 Flash 支持 720p / 1080p,无 480p 与 4K)",
+        )
+        return NodeDef(
+            name="seedance2.6_flash",
+            display_name="Seedance 2.6 Flash",
+            task_type=TaskType("video"),
+            backend="seedance",
+            # 静态兜底 = 720p 5s 无输入视频(官方示例 3.02 元 = 302 积分)
+            point_cost=302,
+            description="2.6 高速低价档，支持 720p/1080p，最长 30 秒",
+            knowledge_content=(
+                "字节跳动 Seedance 2.6 Flash(Model ID: doubao-seedance-2-6-flash-261215)。"
+                "\n"
+                "支持 720p 与 1080p 两档分辨率,速度更快、价格更低;凭证复用火山方舟 Ark Key。"
+                "\n"
+                "任务形态(task_mode)与 Seedance 2.6 相同:"
+                "\n"
+                "  - auto(默认): 按输入自动 文生/图生/首尾帧/多模态"
+                "\n"
+                "  - edit: 视频编辑(需 4~30s 参考视频;ratio 须 adaptive, duration 须 -1)"
+                "\n"
+                "  - extend: 视频延长(需参考视频;ratio 须 adaptive)"
+                "\n"
+                "多图角色(frame_mode):auto / first_last / reference。"
+                "\n"
+                "优势:720p(28/17 元/M) 与 1080p(25/15 元/M) 极高性价比、最长 30 秒直出、mp4/mov 输出。"
+                "\n"
+                "限制:无 480p、无 4K;不支持样片/成片(draft 仅 2.5);不支持 camera_fixed(仅 1.x);"
+                "\n"
+                "编辑/延长/首帧·首尾帧须 ratio=adaptive,编辑须 duration=-1。"
+                "\n"
+            ),
+            requirements=["seedance_apikey"],
+            backend_model="doubao-seedance-2-6-flash-261215",
+            backend_models={"ark": "doubao-seedance-2-6-flash-261215"},
+            mode="declarative",
+            inputs=inputs,
+            outputs=dict(base.outputs),
+            capabilities=CapabilityManifest(
+                supported_tasks=["video"],
+                mode="async_poll",
+                priority=93,
+            ),
+        )
+
+    def estimate_cost(self, request: GenerationRequest) -> int:
+        """动态计费:720p(28/17) / 1080p(25/15) 元/M token。"""
+        return estimate_seedance26_flash_points(
+            _seedance26_req_resolution(request),
+            _seedance26_req_duration(request),
+            video_refs=request.video_refs,
+            input_video_duration=input_video_duration_from_params(request.params),
+            ratio=_seedance26_req_ratio(request),
+        )
+
+    def settle_cost(self, request: GenerationRequest, usage: dict[str, Any]) -> Optional[int]:
+        fallback = _seedance26_req_resolution(request)
+        resolution = resolution_from_usage(usage) or fallback
+        return settle_seedance26_flash_points(
+            usage,
+            str(resolution),
+            video_refs=request.video_refs,
+            input_video_duration=input_video_duration_from_params(request.params),
+            output_duration=_settle_output_duration(request, usage),
+        )
+
+    def point_range(self) -> tuple[int, int]:
+        """积分范围:最小(720p + 4s + 无输入) ~ 最大(1080p + 30s + 输入 30s)。"""
+        candidates: list[int] = []
+        for res in ("720p", "1080p"):
+            for dur in (4, 30):
+                candidates.append(estimate_seedance26_flash_points(res, dur, video_refs=None))
+                candidates.append(estimate_seedance26_flash_points(res, dur, input_video_duration=30.0))
+        return (min(candidates), max(candidates))
 
 
 class Seedance2MiniDef(SeedanceVideoModel):
@@ -2142,6 +2449,8 @@ ALL_MODELS = [
     Seedance2Def,
     Seedance25Def,
     Seedance25FlashDef,
+    Seedance26Def,
+    Seedance26FlashDef,
     Seedance2MiniDef,
     Seedance2FastDef,
     HappyHorse11Def,
