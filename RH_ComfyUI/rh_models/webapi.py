@@ -239,6 +239,11 @@ async def estimate_model_cost(
     layer_max_images: Optional[int] = None,
     image_task: Optional[str] = None,
     has_mask: Optional[bool] = None,
+    prompt: Optional[str] = None,
+    task_mode: Optional[str] = None,
+    num_audio_refs: int = 0,
+    input_audio_duration: Optional[float] = None,
+    track_count: Optional[int] = None,
 ) -> dict[str, object]:
     """根据用户实时选择的参数,估算某模型消耗的积分。
 
@@ -281,6 +286,11 @@ async def estimate_model_cost(
         layer_max_images=layer_max_images,
         image_task=image_task,
         has_mask=has_mask,
+        prompt=prompt,
+        task_mode=task_mode,
+        num_audio_refs=num_audio_refs,
+        input_audio_duration=input_audio_duration,
+        track_count=track_count,
     )
 
 

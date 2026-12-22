@@ -778,6 +778,11 @@ async def estimate_model_points(
     layer_max_images: Optional[int] = None,
     image_task: Optional[str] = None,
     has_mask: Optional[bool] = None,
+    prompt: Optional[str] = None,
+    task_mode: Optional[str] = None,
+    num_audio_refs: int = 0,
+    input_audio_duration: Optional[float] = None,
+    track_count: Optional[int] = None,
 ) -> dict[str, Any]:
     """根据用户实时选择的参数,估算某模型消耗的积分。
 
@@ -825,8 +830,30 @@ async def estimate_model_points(
             },
         }
     """
-    from ..utils.core.request import TaskType, GenerationRequest
+    from ..utils.core.request import GenerationRequest
     from ..core.routing.registry import model_registry
+
+    echo_params = _build_echo_params(
+        ratio=ratio,
+        image_size=image_size,
+        quality=quality,
+        resolution=resolution,
+        duration=duration,
+        generate_audio=generate_audio,
+        num_input_images=num_input_images,
+        num_video_refs=num_video_refs,
+        input_video_duration=input_video_duration,
+        n=n,
+        layer_decomposition=layer_decomposition,
+        layer_max_images=layer_max_images,
+        image_task=image_task,
+        has_mask=has_mask,
+        prompt=prompt,
+        task_mode=task_mode,
+        num_audio_refs=num_audio_refs,
+        input_audio_duration=input_audio_duration,
+        track_count=track_count,
+    )
 
     model_obj = model_registry.get(model_name)
     if model_obj is None:
@@ -835,22 +862,7 @@ async def estimate_model_points(
             "point_cost": 0,
             "is_dynamic": False,
             "error": f"模型 {model_name!r} 未注册",
-            "params": _build_echo_params(
-                ratio=ratio,
-                image_size=image_size,
-                quality=quality,
-                resolution=resolution,
-                duration=duration,
-                generate_audio=generate_audio,
-                num_input_images=num_input_images,
-                num_video_refs=num_video_refs,
-                input_video_duration=input_video_duration,
-                n=n,
-                layer_decomposition=layer_decomposition,
-                layer_max_images=layer_max_images,
-                image_task=image_task,
-                has_mask=has_mask,
-            ),
+            "params": echo_params,
         }
 
     params: dict[str, Any] = {}
@@ -876,17 +888,26 @@ async def estimate_model_points(
         params["image_task"] = image_task
     if has_mask is not None:
         params["has_mask"] = has_mask
+    if task_mode is not None:
+        params["task_mode"] = task_mode
+    if input_audio_duration is not None:
+        params["input_audio_duration"] = input_audio_duration
+    if track_count is not None:
+        params["track_count"] = track_count
 
     # 占位:estimate_cost 只调 len() 不读内容,避免下载真实媒体
     placeholder_images = [b""] * max(num_input_images, 0) if num_input_images > 0 else []
     placeholder_video_refs: list[MediaRef] = [
         MediaRef(kind=MediaKind.VIDEO, data=b"") for _ in range(max(num_video_refs, 0))
     ]
+    placeholder_audio_refs: list[MediaRef] = [
+        MediaRef(kind=MediaKind.AUDIO, data=b"") for _ in range(max(num_audio_refs, 0))
+    ]
 
     # ratio/duration/generate_audio 顶层:Seedance/Kling 等从 request 顶层字段读
     req = GenerationRequest(
-        task_type=TaskType.IMAGE,
-        prompt="",
+        task_type=model_obj.modality,
+        prompt=prompt or "",
         ratio=ratio,
         resolution=resolution,
         duration=duration if duration is not None else 5,
@@ -894,6 +915,7 @@ async def estimate_model_points(
         params=params,
         images=placeholder_images,
         video_refs=placeholder_video_refs,
+        audio_refs=placeholder_audio_refs,
     )
 
     try:
@@ -905,22 +927,7 @@ async def estimate_model_points(
             "point_cost": model_obj.point_cost,
             "is_dynamic": False,
             "error": f"动态估算失败: {e}",
-            "params": _build_echo_params(
-                ratio=ratio,
-                image_size=image_size,
-                quality=quality,
-                resolution=resolution,
-                duration=duration,
-                generate_audio=generate_audio,
-                num_input_images=num_input_images,
-                num_video_refs=num_video_refs,
-                input_video_duration=input_video_duration,
-                n=n,
-                layer_decomposition=layer_decomposition,
-                layer_max_images=layer_max_images,
-                image_task=image_task,
-                has_mask=has_mask,
-            ),
+            "params": echo_params,
         }
 
     is_dynamic = cost != model_obj.point_cost
@@ -936,22 +943,7 @@ async def estimate_model_points(
         "point_cost": cost,
         "is_dynamic": is_dynamic,
         "point_range": {"min": range_min, "max": range_max},
-        "params": _build_echo_params(
-            ratio=ratio,
-            image_size=image_size,
-            quality=quality,
-            resolution=resolution,
-            duration=duration,
-            generate_audio=generate_audio,
-            num_input_images=num_input_images,
-            num_video_refs=num_video_refs,
-            input_video_duration=input_video_duration,
-            n=n,
-            layer_decomposition=layer_decomposition,
-            layer_max_images=layer_max_images,
-            image_task=image_task,
-            has_mask=has_mask,
-        ),
+        "params": echo_params,
     }
 
 
@@ -971,6 +963,11 @@ def _build_echo_params(
     layer_max_images: Optional[int] = None,
     image_task: Optional[str] = None,
     has_mask: Optional[bool] = None,
+    prompt: Optional[str] = None,
+    task_mode: Optional[str] = None,
+    num_audio_refs: int = 0,
+    input_audio_duration: Optional[float] = None,
+    track_count: Optional[int] = None,
 ) -> dict[str, Any]:
     """构造 estimate 返回值里的 params echo 字典,所有路径共用避免漂移。"""
     return {
@@ -988,6 +985,11 @@ def _build_echo_params(
         "layer_max_images": layer_max_images,
         "image_task": image_task,
         "has_mask": has_mask,
+        "prompt": prompt,
+        "task_mode": task_mode,
+        "num_audio_refs": num_audio_refs,
+        "input_audio_duration": input_audio_duration,
+        "track_count": track_count,
     }
 
 

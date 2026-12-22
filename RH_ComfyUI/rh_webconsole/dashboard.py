@@ -115,11 +115,13 @@ class DashboardSnapshot(TypedDict):
 # 通道名 → 人类可读标签。取不到时直接用通道名本身,不猜。
 _CHANNEL_LABELS: dict[str, str] = {
     "ark": "火山方舟 ARK",
+    "ark_audio": "火山方舟音频生成",
     "azure": "Azure GPT-Image",
     "comfyui": "ComfyUI 工作流",
     "dashscope": "阿里云百炼 DashScope",
     "dashscope_image": "DashScope 生图",
     "dashscope_tts": "DashScope 语音合成",
+    "doubao_tts": "豆包语音合成 3.0",
     "fishaudio": "Fish Audio",
     "gemini": "Gemini 生图",
     "gemini_speech": "Gemini 语音",
@@ -151,6 +153,9 @@ def channel_label(name: str) -> str:
 _MODEL_ICON_RULES: tuple[tuple[str, str], ...] = (
     ("seedance", "doubao"),
     ("seedream", "doubao"),
+    ("doubao", "doubao"),
+    ("seed-audio", "doubao"),
+    ("seed-tts", "doubao"),
     ("banana", "gemini"),
     ("gemini", "gemini"),
     ("gpt", "openai"),

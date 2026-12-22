@@ -72,12 +72,24 @@ class DigitalHumanSpeechBase(AIGCGenerationBase):
     modality: TaskType = TaskType.SPEECH
 
     # ── 模态级能力开关 ──
-    supports_voice_clone: bool = False  # 是否接受 reference_audio
+    supports_voice_clone: bool = False  # 是否接受 reference_audio / audio_refs
     supports_mood: bool = False  # 是否接受情绪/风格指令
     builtin_voices: list[str] = []  # 预置音色 id 列表(空=无预置音色)
     has_default_voice: bool = True  # 未提供参考音频时是否有内置默认音色
     reference_audio_formats: list[str] = ["audio/mpeg", "audio/wav"]
     max_text_length: int = 2000
+    # ── 扩展多模态与音频创作能力开关 ──
+    supports_image_ref: bool = False  # 参考图片生音频(TI2A)
+    max_image_refs: int = 0
+    supports_video_ref: bool = False  # 参考视频生音频 / 视频翻配(TV2A / TAV2A)
+    max_video_refs: int = 0
+    max_audio_refs: int = 0  # 0=不限数量(仅受 supports_voice_clone 约束)
+    supports_audio_separation: bool = False  # 音频分轨(多音轨输出)
+    supports_video_dubbing: bool = False  # 视频翻配(可返回配音视频与双语字幕)
+    supports_subtitles: bool = False  # 字幕产物(SRT / JSONL / 字词时间戳)
+    supports_ssml: bool = False  # 支持 SSML 标记输入(与 prompt 互斥)
+    allow_empty_prompt: bool = False  # 允许空 prompt(视频翻配 / SSML 等场景)
+    audio_mention_template: str | None = None  # 例 "@音频{index}": 保留多段 audio_refs
 
     # ── 情绪风格(子类覆盖;默认自然语言,即情绪走独立字段、正文内联标记剥离) ──
     emotion_style: EmotionStyle = EmotionStyle.NATURAL_LANGUAGE
@@ -88,7 +100,7 @@ class DigitalHumanSpeechBase(AIGCGenerationBase):
         schema: dict[str, PortSpec] = {
             "prompt": PortSpec(
                 type=PortType.TEXT,
-                required=True,
+                required=not self.allow_empty_prompt,
                 description=f"待合成文本(≤{self.max_text_length} 字)",
             ),
         }
@@ -99,8 +111,45 @@ class DigitalHumanSpeechBase(AIGCGenerationBase):
                 mime_types=list(self.reference_audio_formats),
                 description="参考音频:传入即克隆音色,可由音频输入口连线提供",
             )
+            if self.max_audio_refs > 1:
+                schema["audio_refs"] = PortSpec(
+                    type=PortType.LIST,
+                    item_type=PortType.AUDIO,
+                    min_items=0,
+                    max_items=self.max_audio_refs,
+                    required=False,
+                    mime_types=list(self.reference_audio_formats),
+                    description=f"多段参考音频(最多 {self.max_audio_refs} 段)",
+                )
+        if self.supports_audio_separation:
+            schema["source_audio"] = PortSpec(
+                type=PortType.AUDIO,
+                required=False,
+                mime_types=list(self.reference_audio_formats),
+                description="待分轨源音频",
+            )
+        if self.supports_image_ref:
+            schema["images"] = PortSpec(
+                type=PortType.LIST,
+                item_type=PortType.IMAGE,
+                min_items=0,
+                max_items=self.max_image_refs or 1,
+                required=False,
+                description="参考图片",
+            )
+        if self.supports_video_ref:
+            schema["video_refs"] = PortSpec(
+                type=PortType.LIST,
+                item_type=PortType.VIDEO,
+                min_items=0,
+                max_items=self.max_video_refs or 1,
+                required=False,
+                description="参考视频或待翻配视频",
+            )
         if self.supports_mood:
             schema["mood"] = PortSpec(type=PortType.STRING, required=False, description="情绪/风格指令")
+        if self.supports_ssml:
+            schema["ssml"] = PortSpec(type=PortType.TEXT, required=False, description="SSML 标记文本(与 prompt 互斥)")
         if self.builtin_voices:
             schema["voice_id"] = PortSpec(
                 type=PortType.ENUM,
@@ -112,6 +161,24 @@ class DigitalHumanSpeechBase(AIGCGenerationBase):
 
     def input_schema(self) -> dict[str, PortSpec]:
         return self.base_speech_schema()
+
+    def output_schema(self) -> dict[str, PortSpec]:
+        outputs: dict[str, PortSpec] = {
+            "audio": PortSpec(type=PortType.OUTPUT_AUDIO, description="生成的音频"),
+        }
+        if self.supports_video_dubbing or self.supports_video_ref:
+            outputs["video"] = PortSpec(
+                type=PortType.OUTPUT_VIDEO,
+                required=False,
+                description="配音后的成品视频(按需返回)",
+            )
+        if self.supports_subtitles:
+            outputs["subtitles"] = PortSpec(
+                type=PortType.OUTPUT_TEXT,
+                required=False,
+                description="字幕产物(SRT / JSONL / 字词时间戳)",
+            )
+        return outputs
 
     def normalize(self, request: GenerationRequest) -> GenerationRequest:
         """先把连线参考音提升成克隆端口，再做情绪整形。
@@ -128,11 +195,20 @@ class DigitalHumanSpeechBase(AIGCGenerationBase):
     def _adopt_linked_voice(self, request: GenerationRequest) -> GenerationRequest:
         """audio_refs 里已有字节、但克隆端口还空着时，补上音色。
 
-        调用方在计费前按 schema 做过同样的改写。schema 查不到时那一步会静默跳过，
-        任务仍成功，只是走了内置默认音色。这里兜住所有入口。
+        多模态引用模型(声明 audio_mention_template)保留完整 audio_refs 列表，
+        只把调用方代号 ``[@参考音频N]`` 改写成模板(如 ``@音频N``)，不折叠为单音色。
         调用方已经写了 reference_audio / reference_audios 时不动，避免盖掉显式音色。
-        不清理 audio_refs：ASR 和多模态视频还要读它。
+        不清理 audio_refs：ASR 和多模态音频还要读它。
         """
+        if self.audio_mention_template is not None:
+            tpl = self.audio_mention_template
+            if request.prompt and _AUDIO_MENTION_RE.search(request.prompt):
+                request.prompt = _AUDIO_MENTION_RE.sub(
+                    lambda m: tpl.format(index=int(m.group(1))),
+                    request.prompt,
+                )
+            return request
+
         if not self.supports_voice_clone:
             return request
         if request.reference_audio is not None or request.reference_audios:
@@ -157,6 +233,7 @@ class DigitalHumanSpeechBase(AIGCGenerationBase):
         一律当普通文本(不翻译、不剥离)。
 
         - inline_bracket:情绪块就地展开为 `[english]` + 结构化情绪并入句首,mood 清空
+        - hybrid:情绪块就地展开为 `[english]`,同时保留结构化 mood 给独立指令字段
         - enum:剥离情绪块 + 结构化情绪/块标签收敛到枚举
         - natural_language:剥离情绪块;无结构化情绪时用首个块标签兜底
         - none / 不支持情绪:剥离情绪块并清空 mood
@@ -169,6 +246,10 @@ class DigitalHumanSpeechBase(AIGCGenerationBase):
                 text = f"{to_inline_tag(request.mood)} {text}"
             request.prompt = text
             request.mood = None
+            return request
+
+        if style is EmotionStyle.HYBRID:
+            request.prompt = render_inline_markers(request.prompt)
             return request
 
         cleaned, labels = extract_emotion_markers(request.prompt)
@@ -185,14 +266,34 @@ class DigitalHumanSpeechBase(AIGCGenerationBase):
 
     def validate(self, request: GenerationRequest) -> None:
         super().validate(request)
-        if len(request.prompt) > self.max_text_length:
+        if request.prompt and len(request.prompt) > self.max_text_length:
             raise ValidationError(
                 f"文本长度 {len(request.prompt)} 超过 {self.display_name} 上限 {self.max_text_length} 字"
             )
-        if request.reference_audio is not None and not self.supports_voice_clone:
+        accepts_audio = self.supports_voice_clone or self.supports_audio_separation
+        if request.reference_audio is not None and not accepts_audio:
             raise ValidationError(f"{self.display_name} 不支持参考音频克隆;请换用支持克隆的模型")
+        if request.audio_refs and not accepts_audio:
+            raise ValidationError(f"{self.display_name} 不支持参考音频输入")
+        if self.max_audio_refs > 0 and len(request.audio_refs) > self.max_audio_refs:
+            raise ValidationError(
+                f"{self.display_name} 参考音频最多 {self.max_audio_refs} 段,当前 {len(request.audio_refs)} 段"
+            )
+        if request.images and not self.supports_image_ref:
+            raise ValidationError(f"{self.display_name} 不支持参考图片输入")
+        if self.max_image_refs > 0 and len(request.images) > self.max_image_refs:
+            raise ValidationError(
+                f"{self.display_name} 参考图片最多 {self.max_image_refs} 张,当前 {len(request.images)} 张"
+            )
+        if request.video_refs and not self.supports_video_ref:
+            raise ValidationError(f"{self.display_name} 不支持参考视频输入")
+        if self.max_video_refs > 0 and len(request.video_refs) > self.max_video_refs:
+            raise ValidationError(
+                f"{self.display_name} 参考视频最多 {self.max_video_refs} 段,当前 {len(request.video_refs)} 段"
+            )
         if (
             request.reference_audio is None
+            and not request.audio_refs
             and self.supports_voice_clone
             and not self.builtin_voices
             and not self.has_default_voice

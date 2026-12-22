@@ -18,6 +18,8 @@ from .overrides import (
     IndexTTS2Model,
     IndexTTS25Model,
     MinimaxSpeechModel,
+    DoubaoSeedTts3Model,
+    DoubaoSeedAudio15Model,
 )
 from ...utils.core.types import PortSpec, PortType, CapabilityManifest
 from ...utils.core.request import TaskType, GenerationRequest
@@ -26,6 +28,20 @@ from ...utils.mappers.speech import index_tts2_mapper as _index_tts2_mapper
 from ...rh_config.fish_models import FISH_TTS_MODELS, FishModelSpec
 from ...utils.mappers.qwen_tts import qwen_tts_mapper_for as _qwen_tts_mapper_for
 from ...utils.mappers.gemini_tts import gemini_tts_mapper_for as _gemini_tts_mapper_for
+from ...utils.mappers.seed_audio import (
+    SEED_AUDIO_SAMPLE_RATES,
+    SEED_AUDIO_OUTPUT_FORMATS,
+    SEED_AUDIO_INCLUDE_OPTIONS,
+    SEED_AUDIO_DUBBING_LANGUAGES,
+    SEED_AUDIO_DIALOGUE_ENHANCEMENT,
+    seed_audio_mapper_for as _seed_audio_mapper_for,
+)
+from ...utils.mappers.doubao_tts3 import (
+    DOUBAO_TTS3_FORMATS,
+    DOUBAO_TTS3_BIT_RATES,
+    DOUBAO_TTS3_SAMPLE_RATES,
+    doubao_tts3_mapper_for as _doubao_tts3_mapper_for,
+)
 from ...utils.mappers.mimo_speech import mimo_tts_mapper as _mimo_tts_mapper
 from ...utils.mappers.extra_billing import estimate_mimo_tts_points, estimate_minimax_t2a_points
 from ...utils.mappers.minimax_speech import minimax_t2a_speech_mapper as _minimax_t2a_speech_mapper
@@ -39,7 +55,24 @@ from ...utils.mappers.qwen_tts_voices import (
 )
 from ...utils.mappers.fishaudio_speech import fishaudio_tts_mapper_for as _fishaudio_tts_mapper_for
 from ...utils.mappers.qwen_tts_billing import settle_qwen_tts_points, estimate_qwen_tts_points
+from ...utils.backends.ark_audio.config import (
+    ARK_AUDIO_MODEL_NAME,
+    ARK_AUDIO_UPSTREAM_MODEL,
+)
+from ...utils.backends.doubao_tts.config import DOUBAO_TTS3_MODEL_NAME
+from ...utils.backends.doubao_tts.voices import (
+    DOUBAO_TTS3_VOICES,
+    DOUBAO_TTS3_VOICE_TITLES,
+    DOUBAO_TTS3_DEFAULT_VOICE,
+    DOUBAO_TTS3_COMMON_LANGUAGES,
+)
 from ...utils.mappers.gemini_tts_billing import settle_gemini_tts_points, estimate_gemini_tts_points
+from ...utils.mappers.seed_audio_billing import (
+    SEED_AUDIO_REF_VIDEO_POINTS_PER_MIN,
+    settle_seed_audio_points,
+    estimate_seed_audio_points,
+)
+from ...utils.mappers.doubao_tts3_billing import estimate_doubao_tts3_points
 from ...utils.backends.gemini_speech.voices import (
     GEMINI_TTS_VOICES,
     GEMINI_TTS_DEFAULT_VOICE,
@@ -741,12 +774,472 @@ def _build_qwen_tts(spec: _QwenTtsSpec) -> _QwenTtsCtor:
 
 _QWEN_TTS_BY_NAME: dict[str, _QwenTtsCtor] = {spec.name: _build_qwen_tts(spec) for spec in _QWEN_TTS_SPECS}
 
+
+class DoubaoSeedAudio15Def(DoubaoSeedAudio15Model):
+    """Doubao-Seed-Audio-1.5 — 火山方舟专业级多模态音频生成(同步接口)。"""
+
+    def __init__(self) -> None:
+        super().__init__(self.node_def())
+
+    @staticmethod
+    def node_def() -> NodeDef:
+        return NodeDef(
+            name=ARK_AUDIO_MODEL_NAME,
+            display_name="Doubao-Seed-Audio-1.5",
+            task_type=TaskType("speech"),
+            backend="ark_audio",
+            backend_model=ARK_AUDIO_UPSTREAM_MODEL,
+            point_cost=17,
+            description="多模态音频生成/分轨/视频翻配",
+            knowledge_content=(
+                "Doubao-Seed-Audio-1.5(doubao-seed-audio-1.5) —— 火山方舟专业级多模态音频生成模型。"
+                "\n"
+                "支持四类互斥任务(task_mode 可显式指定或 auto 自动推断):"
+                "\n"
+                "1. text_to_audio(文生音频): 仅传提示词,最长 6 分钟完整音频(1.00元/分钟=100积分/分钟)。"
+                "\n"
+                "2. reference(多模态参考生音频): 提示词 + 参考音频/音色(≤6段,支持 speaker:// 与 file://) / "
+                "参考视频(≤1段) / 参考图片(≤1张,不可与音视频同传);"
+                "多参考音频在正文用 @音频1 / @音频2 引用。不含视频 100积分/分钟,含视频(TV2A/TAV2A) 600积分/分钟。"
+                "\n"
+                "3. separate(音频分轨): 提示词 + 1段待分轨音频(source_audio),"
+                "输出最多6条音轨(speaker/sfx/bgm/composite),35积分/分钟。"
+                "\n"
+                "4. dubbing(视频翻配): 1段待翻配视频(video_refs)+target_language(30语种,留空 prompt),"
+                "支持人声增强(dialogue_enhancement)、外部SRT字幕(custom_subtitle)或术语词(glossaries,互斥),"
+                "400积分/分钟。"
+                "\n"
+                "附加产物 include 支持 video_url(视频参考/翻配)、subtitles.srt/jsonl、"
+                "subtitles_source.srt/jsonl(翻配)。"
+                "\n"
+                "计费按响应 usage.duration_ms 精确折算积分(1元=100积分,不做整分钟取整,"
+                "倍速不影响计费时长),预扣后按真实用量结算差额。"
+                "\n"
+                "凭证复用火山方舟 ARK(Seedance_apikey_ark)。"
+                "\n"
+            ),
+            requirements=["Seedance_apikey_ark"],
+            mode="programmatic",
+            mapper_func=_seed_audio_mapper_for(ARK_AUDIO_UPSTREAM_MODEL),
+            inputs={
+                "prompt": PortSpec(
+                    type=PortType.TEXT,
+                    required=False,
+                    title="提示词",
+                    description="生成/分轨提示词(≤10000字符;视频翻配模式须留空)",
+                ),
+                "task_mode": PortSpec(
+                    type=PortType.ENUM,
+                    values=["auto", "text_to_audio", "reference", "separate", "dubbing"],
+                    default="auto",
+                    required=False,
+                    title="任务模式",
+                    description="互斥任务类型:auto 自动推断 / text_to_audio / reference / separate / dubbing",
+                    value_titles={
+                        "auto": "自动推断",
+                        "text_to_audio": "文生音频",
+                        "reference": "多模态参考生音频",
+                        "separate": "音频分轨",
+                        "dubbing": "视频翻配",
+                    },
+                ),
+                "audio_refs": PortSpec(
+                    type=PortType.LIST,
+                    item_type=PortType.AUDIO,
+                    min_items=0,
+                    max_items=6,
+                    required=False,
+                    mime_types=["audio/wav", "audio/mpeg"],
+                    title="参考音频",
+                    description="多模态参考音频(wav/mp3,单段2-30s,最多6段含音色ID)",
+                ),
+                "reference_audio": PortSpec(
+                    type=PortType.AUDIO,
+                    required=False,
+                    mime_types=["audio/wav", "audio/mpeg"],
+                    title="单段参考音频",
+                    description="快捷单段参考音频(等价 1 段 audio_refs)",
+                ),
+                "source_audio": PortSpec(
+                    type=PortType.AUDIO,
+                    required=False,
+                    mime_types=["audio/wav", "audio/mpeg"],
+                    title="待分轨音频",
+                    description="音频分轨源音频(wav/mp3,2-360s,≤90MB)",
+                ),
+                "images": PortSpec(
+                    type=PortType.LIST,
+                    item_type=PortType.IMAGE,
+                    min_items=0,
+                    max_items=1,
+                    required=False,
+                    title="参考图片",
+                    description="参考图片(最多1张,≤10MB;不能与音频或视频同时传入)",
+                ),
+                "video_refs": PortSpec(
+                    type=PortType.LIST,
+                    item_type=PortType.VIDEO,
+                    min_items=0,
+                    max_items=1,
+                    required=False,
+                    title="参考/翻配视频",
+                    description="参考视频或待翻配视频(mp4/mov,4-360s,需公网URL/TOS或由宿主外链化)",
+                ),
+                "voice_id": PortSpec(
+                    type=PortType.STRING,
+                    required=False,
+                    title="固定音色ID",
+                    description="预置音色(speaker://<id>)或已注册音色(file://<file-v-...>),占用6段参考音频额度",
+                ),
+                "output_format": PortSpec(
+                    type=PortType.ENUM,
+                    values=list(SEED_AUDIO_OUTPUT_FORMATS),
+                    default="wav",
+                    required=False,
+                    title="输出格式",
+                    description="输出音频封装格式:wav / mp3 / pcm / ogg_opus",
+                ),
+                "sample_rate": PortSpec(
+                    type=PortType.ENUM,
+                    values=list(SEED_AUDIO_SAMPLE_RATES),
+                    default=44100,
+                    required=False,
+                    title="采样率",
+                    description="输出采样率(Hz);ogg_opus 仅支持 48000",
+                ),
+                "speech_rate": PortSpec(
+                    type=PortType.INTEGER,
+                    default=0,
+                    minimum=-50,
+                    maximum=100,
+                    required=False,
+                    title="语速调整",
+                    description="语速 [-50, 100](-50≈0.5x,100≈2x);分轨/翻配及输出成品视频不支持",
+                ),
+                "loudness_rate": PortSpec(
+                    type=PortType.INTEGER,
+                    default=0,
+                    minimum=-50,
+                    maximum=100,
+                    required=False,
+                    title="音量调整",
+                    description="音量 [-50, 100];分轨与视频翻配不支持",
+                ),
+                "pitch_rate": PortSpec(
+                    type=PortType.INTEGER,
+                    default=0,
+                    minimum=-12,
+                    maximum=12,
+                    required=False,
+                    title="音调调整",
+                    description="音调 [-12, 12];分轨与视频翻配不支持",
+                ),
+                "include": PortSpec(
+                    type=PortType.LIST,
+                    item_type=PortType.STRING,
+                    required=False,
+                    values=list(SEED_AUDIO_INCLUDE_OPTIONS),
+                    title="附加产物",
+                    description=(
+                        "可选 video_url / subtitles.srt / subtitles.jsonl / "
+                        "subtitles_source.srt / subtitles_source.jsonl"
+                    ),
+                ),
+                "target_language": PortSpec(
+                    type=PortType.ENUM,
+                    values=list(SEED_AUDIO_DUBBING_LANGUAGES),
+                    required=False,
+                    title="翻配目标语种",
+                    description="仅视频翻配任务生效,支持 30 种目标语言",
+                ),
+                "dialogue_enhancement": PortSpec(
+                    type=PortType.ENUM,
+                    values=list(SEED_AUDIO_DIALOGUE_ENHANCEMENT),
+                    default="off",
+                    required=False,
+                    title="人声增强",
+                    description="视频翻配人声增强档位(off/low/medium/high,无额外计费)",
+                ),
+                "watermark": PortSpec(
+                    type=PortType.BOOLEAN,
+                    default=False,
+                    required=False,
+                    title="音频水印",
+                    description="是否在音频末尾添加节奏标识",
+                ),
+            },
+            outputs={
+                "audio": PortSpec(
+                    type=PortType.OUTPUT_AUDIO,
+                    description="生成的音频(分轨时主产物为首轨,全轨见 outputs)",
+                ),
+                "video": PortSpec(
+                    type=PortType.OUTPUT_VIDEO,
+                    required=False,
+                    description="配音后的成品视频(include 含 video_url 时返回)",
+                ),
+                "subtitles": PortSpec(type=PortType.OUTPUT_TEXT, required=False, description="SRT / JSONL 字幕产物"),
+            },
+            capabilities=CapabilityManifest(
+                supported_tasks=["speech"],
+                mode="sync",
+                priority=72,
+            ),
+        )
+
+    def estimate_cost(self, request: GenerationRequest) -> int:
+        return estimate_seed_audio_points(request)
+
+    def settle_cost(self, request: GenerationRequest, usage: dict) -> int | None:
+        return settle_seed_audio_points(request, _usage_blob(usage))
+
+    def point_range(self) -> tuple[int, int]:
+        # 最小 1 积分;最大 6 分钟含视频多模态参考(6 min × 600 积分/分钟 = 3600 积分)
+        return (1, 6 * SEED_AUDIO_REF_VIDEO_POINTS_PER_MIN)
+
+
+class DoubaoSeedTts3Def(DoubaoSeedTts3Model):
+    """Doubao-Seed-TTS-3.0 — 豆包语音合成大模型 3.0(HTTP 单向流式 JSONL)。"""
+
+    def __init__(self) -> None:
+        super().__init__(self.node_def())
+
+    @staticmethod
+    def node_def() -> NodeDef:
+        return NodeDef(
+            name=DOUBAO_TTS3_MODEL_NAME,
+            display_name="Doubao-Seed-TTS-3.0",
+            task_type=TaskType("speech"),
+            backend="doubao_tts",
+            backend_model=DOUBAO_TTS3_MODEL_NAME,
+            point_cost=2,
+            description="82种行内标签/100+语种/17种方言",
+            knowledge_content=(
+                "Doubao-Seed-TTS-3.0(doubao-seed-tts-3.0) —— 豆包新一代高表现力语音合成大模型。"
+                "\n"
+                "独特能力:"
+                "\n"
+                "1. 行内标签与自然语言指令并存:正文支持 [happy]/[laughs]/[sighs]/[whispering] 等 82 个中英文标签"
+                "(fidelity_boost=true 时为 36 闭集标签优先保质量,false 时支持全部 82 个标签优先低延迟);"
+                "同时 mood / instructions 作为独立自然语言指令生效,情绪块 <<EMO: ...>> 自动展开为行内标签。"
+                "\n"
+                "2. 100+ 语种与 17 种中文方言(language_code 如 zh-CN-x-sichuan / zh-CN-x-dongbei / "
+                "yue + dialect_boost)。"
+                "\n"
+                "3. 支持字词级字幕时间戳(enable_subtitle=true)、SSML(与 prompt 互斥)、"
+                "发音词典(pronunciation_dictionary)、"
+                "多轮对话上下文一致(session_id)、Markdown/LaTeX 过滤与括号过滤。"
+                "\n"
+                "4. 音色说明:预置 3.0 音色均可跨语种合成;也可直接传入账号已有的 3.0 复刻音色 voice_id "
+                "并开启 similarity_boost。"
+                "为避免误触发 138 元/音色槽位费,不自动为参考音频创建新复刻槽位。"
+                "\n"
+                "计费:1.5 元 / 万字符 = 150 积分 / 万字符(1 个汉字计 2 字符,其余计 1 字符;"
+                "SSML 标签计入字符;向上取整最少 1 积分)。"
+                "\n"
+            ),
+            requirements=["Doubao_TTS_apikey"],
+            mode="programmatic",
+            mapper_func=_doubao_tts3_mapper_for(DOUBAO_TTS3_MODEL_NAME),
+            inputs={
+                "prompt": PortSpec(
+                    type=PortType.TEXT,
+                    required=False,
+                    title="合成文本",
+                    description="待合成文本(≤10000字符,支持行内 [happy]/[laughs] 等标签;与 ssml 互斥)",
+                ),
+                "ssml": PortSpec(
+                    type=PortType.TEXT,
+                    required=False,
+                    title="SSML 文本",
+                    description="完整 SSML 文本(与 prompt 互斥,SSML 模式下不支持行内标签)",
+                ),
+                "voice_id": PortSpec(
+                    type=PortType.STRING,
+                    values=list(DOUBAO_TTS3_VOICES),
+                    value_titles=dict(DOUBAO_TTS3_VOICE_TITLES),
+                    default=DOUBAO_TTS3_DEFAULT_VOICE,
+                    required=False,
+                    title="音色 ID",
+                    description="3.0 预置音色或账号已有 3.0 复刻音色 ID(不支持 2.0/1.0 音色)",
+                ),
+                "mood": PortSpec(
+                    type=PortType.STRING,
+                    required=False,
+                    title="表达指令",
+                    description="自然语言风格指令(写入 voice_settings.instructions,如「温柔自然」)",
+                ),
+                "language_code": PortSpec(
+                    type=PortType.STRING,
+                    values=list(DOUBAO_TTS3_COMMON_LANGUAGES),
+                    default="auto",
+                    required=False,
+                    title="语种/方言",
+                    description="100+ 语种与 17 种中文方言代码(如 auto / zh / en / yue / zh-CN-x-sichuan)",
+                ),
+                "speed": PortSpec(
+                    type=PortType.NUMBER,
+                    default=1.0,
+                    minimum=0.5,
+                    maximum=2.0,
+                    required=False,
+                    title="语速",
+                    description="语速倍率 0.5-2.0",
+                ),
+                "volume": PortSpec(
+                    type=PortType.NUMBER,
+                    default=1.0,
+                    minimum=0.5,
+                    maximum=2.0,
+                    required=False,
+                    title="音量",
+                    description="音量倍率 0.5-2.0",
+                ),
+                "pitch": PortSpec(
+                    type=PortType.INTEGER,
+                    default=0,
+                    minimum=-12,
+                    maximum=12,
+                    required=False,
+                    title="音高",
+                    description="音高偏移 -12 到 12",
+                ),
+                "fidelity_boost": PortSpec(
+                    type=PortType.BOOLEAN,
+                    default=True,
+                    required=False,
+                    title="效果优先",
+                    description="true 优先保障合成效果(36闭集标签);false 优先首包延迟(支持全部82标签)",
+                ),
+                "similarity_boost": PortSpec(
+                    type=PortType.BOOLEAN,
+                    default=False,
+                    required=False,
+                    title="相似度增强",
+                    description="仅复刻音色生效,增强与原参考音频的相似度",
+                ),
+                "dialect_boost": PortSpec(
+                    type=PortType.BOOLEAN,
+                    default=False,
+                    required=False,
+                    title="方言增强",
+                    description="依据 instructions[0] 增强方言表现",
+                ),
+                "output_format": PortSpec(
+                    type=PortType.ENUM,
+                    values=list(DOUBAO_TTS3_FORMATS),
+                    default="mp3",
+                    required=False,
+                    title="输出格式",
+                    description="输出音频格式:mp3 / pcm / ogg_opus",
+                ),
+                "sample_rate": PortSpec(
+                    type=PortType.ENUM,
+                    values=list(DOUBAO_TTS3_SAMPLE_RATES),
+                    default=24000,
+                    required=False,
+                    title="采样率",
+                    description="采样率(Hz);ogg_opus 固定 48000",
+                ),
+                "bit_rate": PortSpec(
+                    type=PortType.ENUM,
+                    values=list(DOUBAO_TTS3_BIT_RATES),
+                    default=64000,
+                    required=False,
+                    title="码率",
+                    description="码率(bps):64000 / 160000(pcm 不支持;mp3@8000Hz 仅支持 64000)",
+                ),
+                "enable_subtitle": PortSpec(
+                    type=PortType.BOOLEAN,
+                    default=False,
+                    required=False,
+                    title="字词字幕",
+                    description="是否返回字词级字幕时间戳(outputs.subtitles_json)",
+                ),
+                "enable_inline_tag": PortSpec(
+                    type=PortType.BOOLEAN,
+                    default=True,
+                    required=False,
+                    title="解析行内标签",
+                    description="是否解析正文中的 [happy]/[laughs] 等标签",
+                ),
+                "text_normalization": PortSpec(
+                    type=PortType.BOOLEAN,
+                    default=True,
+                    required=False,
+                    title="文本归一化",
+                    description="是否对数字、日期等做文本归一化",
+                ),
+                "enable_markdown_filter": PortSpec(
+                    type=PortType.BOOLEAN,
+                    default=False,
+                    required=False,
+                    title="Markdown/LaTeX 过滤",
+                    description="开启后解析 Markdown 格式并支持朗读 LaTeX",
+                ),
+                "max_length_to_filter_parenthesis": PortSpec(
+                    type=PortType.INTEGER,
+                    default=0,
+                    minimum=0,
+                    maximum=100,
+                    required=False,
+                    title="括号过滤长度",
+                    description="过滤括号内注释文本的最大字符数(0-100,0=不过滤)",
+                ),
+                "silence_duration": PortSpec(
+                    type=PortType.INTEGER,
+                    default=0,
+                    minimum=0,
+                    maximum=30000,
+                    required=False,
+                    title="尾静音(ms)",
+                    description="整段文本末尾追加的静音时长(0-30000 ms)",
+                ),
+                "session_id": PortSpec(
+                    type=PortType.STRING,
+                    required=False,
+                    title="会话 ID",
+                    description="多轮对话上下文关联 UUID",
+                ),
+                "watermark": PortSpec(
+                    type=PortType.BOOLEAN,
+                    default=False,
+                    required=False,
+                    title="音频水印",
+                    description="是否在合成结尾添加音频节奏标识",
+                ),
+            },
+            outputs={
+                "audio": PortSpec(type=PortType.OUTPUT_AUDIO, description="生成的语音"),
+                "subtitles": PortSpec(type=PortType.OUTPUT_TEXT, required=False, description="字词级字幕对齐 JSON"),
+            },
+            capabilities=CapabilityManifest(
+                supported_tasks=["speech"],
+                mode="sync",
+                priority=70,
+            ),
+        )
+
+    def estimate_cost(self, request: GenerationRequest) -> int:
+        raw_ssml = request.params["ssml"] if "ssml" in request.params else None
+        ssml = raw_ssml if isinstance(raw_ssml, str) else None
+        return estimate_doubao_tts3_points(request.prompt, ssml=ssml)
+
+    def point_range(self) -> tuple[int, int]:
+        return (
+            estimate_doubao_tts3_points(""),
+            estimate_doubao_tts3_points("你" * self.max_text_length),
+        )
+
+
 ALL_MODELS = [
     IndexTTS2Def,
     IndexTTS25Def,
     MimoTtsDef,
     MinimaxT2aSpeechDef,
     GeminiTtsDef,
+    DoubaoSeedAudio15Def,
+    DoubaoSeedTts3Def,
     *_QWEN_TTS_BY_NAME.values(),
     *_FISH_TTS_BY_NAME.values(),
 ]

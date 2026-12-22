@@ -6,6 +6,7 @@
 不同 TTS 上游消费情绪的方式互斥,由各模型声明 EmotionStyle,基类据此把
 (正文, 情绪块, 结构化情绪 mood) 归一化成上游能直接消费的形态:
 - 内联(inline_bracket):情绪块就地展开为 `[english]`,支持句中定位与叠加;
+- 混合(hybrid):情绪块就地展开为 `[english]`,同时保留结构化 mood 给独立指令字段;
 - 自然语言(natural_language):情绪走独立自由文本字段;情绪块剥离;
 - 固定枚举(enum):情绪收敛到有限集合;情绪块剥离;
 - 无(none):不吃情绪;情绪块剥离。
@@ -21,6 +22,7 @@ class EmotionStyle(str, Enum):
     """模型消费情绪的方式(决定显式情绪块是内联展开还是剥离)"""
 
     INLINE_BRACKET = "inline_bracket"  # 情绪块 → 内联 [tag];结构化情绪并入句首
+    HYBRID = "hybrid"  # 情绪块 → 内联 [tag];同时保留 mood 给独立自然语言指令
     NATURAL_LANGUAGE = "natural_language"  # 情绪走独立自由文本;情绪块剥离
     ENUM = "enum"  # 情绪收敛到固定枚举;情绪块剥离
     NONE = "none"  # 不支持情绪;情绪块剥离
@@ -80,6 +82,47 @@ _ZH_TO_TAG: dict[str, str] = {
     "急促": "in a hurry tone",
     "生动": "fluent",
     "流畅": "fluent",
+    "无聊": "bored",
+    "失望": "disappointed",
+    "好奇": "curious",
+    "疑惑": "puzzled",
+    "冷漠": "indifferent",
+    "疲惫": "tired",
+    "结巴": "stammering",
+    "讽刺": "sarcastic",
+    "懊恼": "frustrated",
+    "挫败": "frustrated",
+    "尴尬": "embarrassed",
+    "愧疚": "guilty",
+    "同情": "sympathetic",
+    "担心": "worried",
+    "安抚": "reassuring",
+    "命令": "commanding",
+    "恳求": "pleading",
+    "惊慌": "panicked",
+    "恐慌": "panicked",
+    "急切": "desperate",
+    "笑声": "laughs",
+    "咳嗽": "coughs",
+    "清嗓": "clears throat",
+    "清嗓子": "clears throat",
+    "吸气": "inhales",
+    "深吸气": "inhales deeply",
+    "倒吸气": "gasps",
+    "呼气": "exhales",
+    "急呼气": "exhales sharply",
+    "抽鼻子": "sniffs",
+    "吸鼻子": "sniffs",
+    "打喷嚏": "sneezes",
+    "咕哝": "muttering",
+    "嘟囔": "muttering",
+    "发抖": "trembling",
+    "声音发抖": "trembling",
+    "声音颤抖": "trembling",
+    "哽咽": "sobs",
+    "呜咽": "whimpers",
+    "闷哼": "grunts",
+    "嗤笑": "scoffs",
 }
 
 # 显式情绪块:`<<EMO: label>>`(与调用方情绪选单/序列化协议一致)。

@@ -29,6 +29,10 @@ from ..utils.backends.kling.catalog import (
     SINGAPORE_ENDPOINT,
 )
 from ..utils.backends.dashscope.config import DASHSCOPE_MODEL_OPTIONS
+from ..utils.backends.doubao_tts.config import (
+    DOUBAO_TTS_MODEL_OPTIONS,
+    DOUBAO_TTS3_DEFAULT_BASE_URL,
+)
 from ..utils.backends.azure_image.catalog import AZURE_IMAGE_MODEL_NAMES, AZURE_IMAGE_DEFAULT_MODELS
 from ..utils.backends.gemini_image.config import GEMINI_MODEL_OPTIONS
 
@@ -83,7 +87,9 @@ _SEEDANCE_ARK_MODEL_NAMES = [
     "seedream5",
     "seedream5_pro",
     "seedream5_5",
+    "doubao-seed-audio-1.5",
 ]
+_DOUBAO_TTS_MODEL_NAMES = list(DOUBAO_TTS_MODEL_OPTIONS)
 _SEEDANCE_RH_MODEL_NAMES = [
     "seedance15_pro",
     "seedance2",
@@ -339,16 +345,46 @@ SERVICE_CONFIG_DEFAULT: Dict[str, GSC] = {
         "留空则全部不走 ARK。须同时打开上方「启用 ARK 供应商」。"
         "可选:seedance15_pro / seedance2 / seedance2.5 / seedance2.5_flash / "
         "seedance2.6 / seedance2.6_flash / seedance2_mini / "
-        "seedance2_fast / seedream5 / seedream5_pro / seedream5_5。",
+        "seedance2_fast / seedream5 / seedream5_pro / seedream5_5 / doubao-seed-audio-1.5。",
         list(_SEEDANCE_ARK_MODEL_NAMES),
         options=list(_SEEDANCE_ARK_MODEL_NAMES),
     ),
     "Seedance_apikey_ark": GsStrConfig(
         "ARK API Key",
-        "火山方舟 ARK API Key。"
-        "用于 Seedance 2.0 / 2.0 Fast / 1.5 Pro / 1.0 Pro 视频系列,"
-        "同时用于 Seedream 5.0 Lite / Pro 与 Seedream 5.5 图片系列(同源 Key)。",
+        "火山方舟 ARK API Key。用于 Seedance 视频系列、Seedream 图片系列与 Doubao-Seed-Audio-1.5 音频生成(同源 Key)。",
         "",
+    ),
+    "divider_doubao_tts": GsDivider(
+        "豆包语音合成 3.0（Doubao-Seed-TTS-3.0）",
+        "火山引擎语音合成大模型 3.0(voice.cn-beijing.volces.com)。"
+        "支持 82 个行内标签、100+ 语种与 17 种中文方言、字词级字幕对齐与 SSML。"
+        "鉴权使用语音控制台 X-Api-Key(与方舟 ARK Key 不同)。",
+        "豆包语音合成 3.0 服务配置",
+    ),
+    "Doubao_TTS_Enable": GsBoolConfig(
+        "启用豆包语音合成 3.0",
+        "是否启用豆包语音合成 3.0。关闭后 doubao-seed-tts-3.0 不可用。",
+        True,
+    ),
+    "Doubao_TTS_BaseURL": GsStrConfig(
+        "豆包语音合成 Base URL",
+        "火山引擎语音合成 3.0 官方 API 根地址(不含 /api/v3 路径)。默认官方地址,支持修改为自定义反代地址。",
+        DOUBAO_TTS3_DEFAULT_BASE_URL,
+        options=[
+            DOUBAO_TTS3_DEFAULT_BASE_URL,
+        ],
+    ),
+    "Doubao_TTS_Enabled_Models": GsListStrConfig(
+        "启用的豆包语音 3.0 模型",
+        "从列表勾选要启用的豆包语音 3.0 模型;可自由添加内部模型名。留空则全部不启用。可选:doubao-seed-tts-3.0。",
+        list(_DOUBAO_TTS_MODEL_NAMES),
+        options=list(_DOUBAO_TTS_MODEL_NAMES),
+    ),
+    "Doubao_TTS_apikey": GsStrConfig(
+        "豆包语音 3.0 API Key",
+        "火山引擎语音控制台获取的 X-Api-Key(用于 Doubao-Seed-TTS-3.0 语音合成)。",
+        "",
+        secret=True,
     ),
     "divider_seedance_runninghub": GsDivider(
         "Seedance RunningHub",

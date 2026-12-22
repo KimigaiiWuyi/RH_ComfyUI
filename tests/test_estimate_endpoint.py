@@ -124,6 +124,11 @@ def test_estimate_params_normalized():
         "layer_max_images": None,
         "image_task": None,
         "has_mask": None,
+        "prompt": None,
+        "task_mode": None,
+        "num_audio_refs": 0,
+        "input_audio_duration": None,
+        "track_count": None,
     }
 
 
@@ -145,6 +150,11 @@ def test_estimate_partial_params():
         "layer_max_images": None,
         "image_task": None,
         "has_mask": None,
+        "prompt": None,
+        "task_mode": None,
+        "num_audio_refs": 0,
+        "input_audio_duration": None,
+        "track_count": None,
     }
     r_default = asyncio.run(estimate_model_points("gpt-image-2"))
     assert r["point_cost"] > r_default["point_cost"]

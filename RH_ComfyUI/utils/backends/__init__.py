@@ -48,7 +48,9 @@ def init_backends() -> AdapterRegistry:
     from .minimax.executor import MiniMaxAdapter
     from .seedream.executor import SeedreamAdapter
     from .tx_aiart.executor import TxAiartAdapter
+    from .ark_audio.executor import ArkAudioAdapter
     from .fishaudio.executor import FishAudioAdapter
+    from .doubao_tts.executor import DoubaoTts3Adapter
     from .gpt_image2.executor import GPTImage2Adapter
     from .gemini_speech.executor import GeminiSpeechAdapter
     from .dashscope.image_executor import DashScopeImageAdapter
@@ -60,8 +62,10 @@ def init_backends() -> AdapterRegistry:
     backend_registry.register(MIMOAdapter())
     backend_registry.register(FishAudioAdapter())
     backend_registry.register(GPTImage2Adapter())
-    # Seedream 5.0(Lite / Pro):复用 Seedance_apikey_ark / Seedance_BaseURL_ark
+    # Seedream 5.0(Lite / Pro) 与 Seed-Audio-1.5:复用 Seedance_apikey_ark / Seedance_BaseURL_ark
     backend_registry.register(SeedreamAdapter())
+    backend_registry.register(ArkAudioAdapter())
+    backend_registry.register(DoubaoTts3Adapter())
     backend_registry.register(TxAiartAdapter())
     backend_registry.register(GeminiSpeechAdapter())
     backend_registry.register(DashScopeTtsAdapter())

@@ -104,6 +104,8 @@ class AdapterChannel(ProviderChannel):
             "tx_aiart": ("TX_AIArt_Enable", "腾讯云混元栏"),
             "dashscope_tts": ("HappyHorse_Enable_dashscope", "DashScope 栏"),
             "dashscope_image": ("HappyHorse_Enable_dashscope", "DashScope 栏"),
+            "ark_audio": ("Seedance_Enable_ark", "火山官方 Seedance / Seedream 栏"),
+            "doubao_tts": ("Doubao_TTS_Enable", "豆包语音合成 3.0 栏"),
         }
         vendor = adapter_vendors.get(self.name)
         if vendor is not None:
@@ -116,8 +118,10 @@ class AdapterChannel(ProviderChannel):
             "fishaudio": ("FishAudio_Enabled_Models", "Fish Audio 栏"),
             "tx_aiart": ("TX_AIArt_Enabled_Models", "腾讯云混元栏"),
             "seedream": ("Seedance_Enabled_Models", "火山官方 Seedance / Seedream 栏"),
+            "ark_audio": ("Seedance_Enabled_Models", "火山官方 Seedance / Seedream 栏"),
             "dashscope_tts": ("DashScope_Enabled_Models", "DashScope 栏"),
             "dashscope_image": ("DashScope_Enabled_Models", "DashScope 栏"),
+            "doubao_tts": ("Doubao_TTS_Enabled_Models", "豆包语音合成 3.0 栏"),
         }
         spec = adapter_lists.get(self.name)
         if spec is None:
@@ -297,16 +301,45 @@ class CoverPipelineModel(_PipelineBackedMixin, CoverGenerationBase):
 
 
 class SpeechPipelineModel(_PipelineBackedMixin, DigitalHumanSpeechBase):
-    """语音模态桥接:reference_audio 是否为一等端口由 YAML 声明决定"""
+    """语音模态桥接:端口能力由 NodeDef 自动推导"""
 
     def __init__(self, node: NodeDef) -> None:
         self._init_from_node(node)
-        self.supports_voice_clone = "reference_audio" in node.inputs
+        self.supports_voice_clone = ("reference_audio" in node.inputs) or ("audio_refs" in node.inputs)
         self.supports_mood = "mood" in node.inputs
         voice_port = node.inputs.get("voice_id")
         self.builtin_voices = list(voice_port.values) if voice_port is not None and voice_port.values else []
         # 存量本地工作流内置默认音色,未提供参考音频不报错(行为保持)
         self.has_default_voice = True
+
+        img_port = node.inputs.get("images")
+        self.supports_image_ref = img_port is not None
+        self.max_image_refs = (
+            int(img_port.max_items)
+            if img_port is not None and img_port.max_items
+            else (1 if self.supports_image_ref else 0)
+        )
+
+        vid_port = node.inputs.get("video_refs")
+        self.supports_video_ref = vid_port is not None
+        self.max_video_refs = (
+            int(vid_port.max_items)
+            if vid_port is not None and vid_port.max_items
+            else (1 if self.supports_video_ref else 0)
+        )
+
+        aud_port = node.inputs.get("audio_refs")
+        self.max_audio_refs = int(aud_port.max_items) if aud_port is not None and aud_port.max_items else 0
+
+        self.supports_audio_separation = "source_audio" in node.inputs
+        self.supports_video_dubbing = "target_language" in node.inputs or "dubbing_config" in node.inputs
+        self.supports_subtitles = (
+            "subtitles" in node.outputs or "enable_subtitle" in node.inputs or "include" in node.inputs
+        )
+        self.supports_ssml = "ssml" in node.inputs
+        prompt_port = node.inputs.get("prompt")
+        if prompt_port is not None and not prompt_port.required:
+            self.allow_empty_prompt = True
 
     def input_schema(self) -> dict[str, PortSpec]:
         # YAML 端口优先;若 YAML 未声明,回落模态骨架 schema(保证参考音频端口暴露)
