@@ -326,6 +326,7 @@ def test_model_estimate_and_settle_cost():
     assert m.estimate_cost(req_input) == 1210
     lo, hi = m.point_range()
     assert lo == estimate_seedance25_flash_points("480p", 4, video_refs=None)
+    assert hi == estimate_seedance25_flash_points("720p", 30, input_video_duration=30.0)
     assert hi > lo
     # 后结算用 Flash 费率
     settled = m.settle_cost(req, {"total_tokens": 108000, "duration": 5})

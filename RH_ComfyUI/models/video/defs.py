@@ -689,10 +689,10 @@ class Seedance25Def(Seedance25VideoModel):
         )
 
     def point_range(self) -> tuple[int, int]:
-        """积分范围:最小(480p + 4s + 无输入) ~ 最大(1080p + 30s + 输入 150s=10×15)。"""
+        """积分范围:最小(480p + 4s + 无输入) ~ 最大(1080p + 30s + 输入 30s)。"""
         return (
             estimate_seedance25_points("480p", 4, video_refs=None),
-            estimate_seedance25_points("1080p", 30, input_video_duration=150.0),
+            estimate_seedance25_points("1080p", 30, input_video_duration=30.0),
         )
 
     def channel_bindings(self) -> list[ChannelBinding]:
@@ -851,10 +851,10 @@ class Seedance25FlashDef(Seedance25FlashVideoModel):
         )
 
     def point_range(self) -> tuple[int, int]:
-        """积分范围:最小(480p + 4s + 无输入) ~ 最大(720p + 30s + 输入 75s=5×15)。"""
+        """积分范围:最小(480p + 4s + 无输入) ~ 最大(720p + 30s + 输入 30s)。"""
         return (
             estimate_seedance25_flash_points("480p", 4, video_refs=None),
-            estimate_seedance25_flash_points("720p", 30, input_video_duration=75.0),
+            estimate_seedance25_flash_points("720p", 30, input_video_duration=30.0),
         )
 
     def channel_bindings(self) -> list[ChannelBinding]:

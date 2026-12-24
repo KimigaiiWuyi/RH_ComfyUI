@@ -457,8 +457,8 @@ def test_seedance25_point_range_dynamic():
     lo, hi = m.point_range()
     assert lo < hi
     assert lo == estimate_seedance25_points("480p", 4, video_refs=None)
-    # max = 1080p 30s 输出 + 150s 输入(10 段 × 15s 上限)
-    assert hi == estimate_seedance25_points("1080p", 30, input_video_duration=150.0)
+    # max = 1080p 30s 输出 + 30s 输入(官方参考视频总时长上限)
+    assert hi == estimate_seedance25_points("1080p", 30, input_video_duration=30.0)
 
 
 def test_seedance15_pro_estimate_cost_with_audio():
