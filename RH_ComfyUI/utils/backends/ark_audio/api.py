@@ -81,7 +81,7 @@ def _as_str_dict(value: object) -> dict[str, object] | None:
 
 
 def _extract_error_detail(resp: httpx.Response) -> tuple[str, str]:
-    """解析方舟错误响应体,返回 (code, message)。"""
+    """解析错误响应体(标准 error 对象或扁平 code/msg),返回 (code, message)。"""
     try:
         parsed: object = resp.json()
     except ValueError:
@@ -92,31 +92,54 @@ def _extract_error_detail(resp: httpx.Response) -> tuple[str, str]:
     if root is None:
         return ("HTTP_ERROR", f"HTTP {resp.status_code}")
     err = _as_str_dict(root["error"]) if "error" in root else None
-    if err is None:
-        return ("HTTP_ERROR", resp.text.strip()[:500] or f"HTTP {resp.status_code}")
-    raw_code = err["code"] if "code" in err else ""
-    raw_msg = err["message"] if "message" in err else ""
-    code = raw_code.strip() if isinstance(raw_code, str) and raw_code.strip() else "ARK_ERROR"
-    msg = raw_msg.strip() if isinstance(raw_msg, str) and raw_msg.strip() else f"HTTP {resp.status_code}"
-    return (code, msg)
+    if err is not None:
+        raw_code = err["code"] if "code" in err else ""
+        raw_msg = err["message"] if "message" in err else ""
+        code = raw_code.strip() if isinstance(raw_code, str) and raw_code.strip() else "ARK_ERROR"
+        msg = raw_msg.strip() if isinstance(raw_msg, str) and raw_msg.strip() else f"HTTP {resp.status_code}"
+        return (code, msg)
+
+    # 兼容扁平错误体 {code, msg/message}
+    raw_msg = root["msg"] if "msg" in root else (root["message"] if "message" in root else "")
+    raw_code = root["code"] if "code" in root else ""
+    if isinstance(raw_msg, str) and raw_msg.strip():
+        if isinstance(raw_code, str) and raw_code.strip():
+            code = raw_code.strip()
+        elif not isinstance(raw_code, bool) and isinstance(raw_code, int):
+            code = str(raw_code)
+        else:
+            code = "HTTP_ERROR"
+        return (code, raw_msg.strip())
+
+    return ("HTTP_ERROR", resp.text.strip()[:500] or f"HTTP {resp.status_code}")
 
 
-def _raise_http_error(resp: httpx.Response) -> None:
+def _raise_http_error(
+    resp: httpx.Response,
+    *,
+    channel: str = _CHANNEL_NAME,
+    log_prefix: str = "[ArkAudio]",
+    user_error_prefix: str = "火山方舟音频生成失败",
+) -> None:
     code, msg = _extract_error_detail(resp)
     kind: FailureKind | None = FailureKind.INVALID_REQUEST if is_content_violation_message(msg) else None
     raise ChannelError.from_http(
         resp.status_code,
         stage="create",
-        channel=_CHANNEL_NAME,
+        channel=channel,
         code=code,
-        message=f"[ArkAudio] HTTP {resp.status_code} {code}: {msg}",
-        user_message=f"火山方舟音频生成失败({code}): {msg}",
+        message=f"{log_prefix} HTTP {resp.status_code} {code}: {msg}",
+        user_message=f"{user_error_prefix}({code}): {msg}",
         kind=kind,
     )
 
 
 class ArkAudioAPI:
     """火山方舟音频生成(Seed-Audio-1.5)同步 HTTP 客户端。"""
+
+    channel_name: str = _CHANNEL_NAME
+    log_prefix: str = "[ArkAudio]"
+    user_error_prefix: str = "火山方舟音频生成失败"
 
     def is_configured(self) -> bool:
         creds = ark_audio_credentials()
@@ -129,16 +152,39 @@ class ArkAudioAPI:
                 "未启用火山 ARK 供应商,请在 Web 控制台启用 Seedance_Enable_ark",
                 kind=FailureKind.CAPABILITY,
                 phase=Phase.BEFORE_SEND,
-                channel=_CHANNEL_NAME,
+                channel=self.channel_name,
             )
         if not creds.api_key:
             raise ChannelError(
                 "未配置火山 ARK API Key,请在 Web 控制台配置 Seedance_apikey_ark",
                 kind=FailureKind.AUTH_OR_QUOTA,
                 phase=Phase.BEFORE_SEND,
-                channel=_CHANNEL_NAME,
+                channel=self.channel_name,
             )
         return (creds.base_url, creds.api_key)
+
+    def _generate_url(self, base_url: str) -> str:
+        return f"{base_url}/contents/generations"
+
+    def _check_root_error(self, root: dict[str, object]) -> None:
+        if "error" not in root:
+            return
+        err = _as_str_dict(root["error"])
+        if err is None:
+            return
+        raw_code = err["code"] if "code" in err else "ARK_ERROR"
+        raw_msg = err["message"] if "message" in err else "生成失败"
+        code = raw_code if isinstance(raw_code, str) else "ARK_ERROR"
+        msg = raw_msg if isinstance(raw_msg, str) else "生成失败"
+        kind = FailureKind.INVALID_REQUEST if is_content_violation_message(msg) else FailureKind.TASK_FAILED
+        raise ChannelError(
+            f"{self.log_prefix} {code}: {msg}",
+            kind=kind,
+            phase=Phase.ACCEPTED,
+            channel=self.channel_name,
+            code=code,
+            user_message=f"{self.user_error_prefix}({code}): {msg}",
+        )
 
     @staticmethod
     def _headers(api_key: str, *, json_body: bool = True) -> dict[str, str]:
@@ -152,9 +198,9 @@ class ArkAudioAPI:
     async def generate(self, body: dict[str, object]) -> ArkAudioResult:
         """调用 POST /contents/generations 并下载产物。"""
         base_url, api_key = self._require_credentials()
-        url = f"{base_url}/contents/generations"
+        url = self._generate_url(base_url)
         set_wire_from_http_body(body)
-        logger.info(f"[ArkAudio] POST {url} model={body['model'] if 'model' in body else ''}")
+        logger.info(f"{self.log_prefix} POST {url} model={body['model'] if 'model' in body else ''}")
 
         timeout = httpx.Timeout(
             connect=30.0,
@@ -169,69 +215,58 @@ class ArkAudioAPI:
             raise ChannelError.from_transport(
                 exc,
                 stage="create",
-                channel=_CHANNEL_NAME,
+                channel=self.channel_name,
                 code="ARK_AUDIO_NETWORK_ERROR",
-                message=f"[ArkAudio] 请求失败: {type(exc).__name__}: {exc}",
-                user_message="火山方舟音频服务网络异常，请稍后重试。",
+                message=f"{self.log_prefix} 请求失败: {type(exc).__name__}: {exc}",
+                user_message="音频服务网络异常，请稍后重试。",
             ) from exc
 
         if resp.status_code != 200:
-            _raise_http_error(resp)
+            _raise_http_error(
+                resp,
+                channel=self.channel_name,
+                log_prefix=self.log_prefix,
+                user_error_prefix=self.user_error_prefix,
+            )
 
         try:
             parsed: object = resp.json()
         except ValueError as exc:
             raise ChannelError(
-                f"[ArkAudio] 响应不是有效 JSON: {exc}",
+                f"{self.log_prefix} 响应不是有效 JSON: {exc}",
                 kind=FailureKind.PROVIDER_FAULT,
                 phase=Phase.AMBIGUOUS,
-                channel=_CHANNEL_NAME,
+                channel=self.channel_name,
             ) from exc
 
         root = _as_str_dict(parsed)
         if root is None:
             raise ChannelError(
-                "[ArkAudio] 响应根节点不是 JSON 对象",
+                f"{self.log_prefix} 响应根节点不是 JSON 对象",
                 kind=FailureKind.PROVIDER_FAULT,
                 phase=Phase.AMBIGUOUS,
-                channel=_CHANNEL_NAME,
+                channel=self.channel_name,
             )
 
         set_vendor_raw(root)
-
-        if "error" in root:
-            err = _as_str_dict(root["error"])
-            if err is not None:
-                raw_code = err["code"] if "code" in err else "ARK_ERROR"
-                raw_msg = err["message"] if "message" in err else "生成失败"
-                code = raw_code if isinstance(raw_code, str) else "ARK_ERROR"
-                msg = raw_msg if isinstance(raw_msg, str) else "生成失败"
-                kind = FailureKind.INVALID_REQUEST if is_content_violation_message(msg) else FailureKind.TASK_FAILED
-                raise ChannelError(
-                    f"[ArkAudio] {code}: {msg}",
-                    kind=kind,
-                    phase=Phase.ACCEPTED,
-                    channel=_CHANNEL_NAME,
-                    code=code,
-                    user_message=f"火山方舟音频生成失败({code}): {msg}",
-                )
+        self._check_root_error(root)
 
         content = _as_str_dict(root["content"]) if "content" in root else None
         if content is None:
             raise ChannelError(
-                "[ArkAudio] 响应缺少 content 字段",
+                f"{self.log_prefix} 响应缺少 content 字段",
                 kind=FailureKind.PROVIDER_FAULT,
                 phase=Phase.ACCEPTED,
-                channel=_CHANNEL_NAME,
+                channel=self.channel_name,
             )
 
         raw_audios = content["audios"] if "audios" in content else None
         if not isinstance(raw_audios, list) or not raw_audios:
             raise ChannelError(
-                "[ArkAudio] 响应缺少生成的音频列表 content.audios",
+                f"{self.log_prefix} 响应缺少生成的音频列表 content.audios",
                 kind=FailureKind.PROVIDER_FAULT,
                 phase=Phase.ACCEPTED,
-                channel=_CHANNEL_NAME,
+                channel=self.channel_name,
             )
 
         tracks = await self._download_tracks(raw_audios)
@@ -303,29 +338,34 @@ class ArkAudioAPI:
             raise ChannelError.from_transport(
                 exc,
                 stage="create",
-                channel=_CHANNEL_NAME,
+                channel=self.channel_name,
                 code="ARK_VOICE_REGISTER_NETWORK_ERROR",
             ) from exc
 
         if resp.status_code not in (200, 201):
-            _raise_http_error(resp)
+            _raise_http_error(
+                resp,
+                channel=self.channel_name,
+                log_prefix=self.log_prefix,
+                user_error_prefix=self.user_error_prefix,
+            )
 
         try:
             parsed: object = resp.json()
         except ValueError as exc:
             raise ChannelError(
-                f"[ArkAudio] 音色注册响应不是有效 JSON: {exc}",
+                f"{self.log_prefix} 音色注册响应不是有效 JSON: {exc}",
                 kind=FailureKind.PROVIDER_FAULT,
                 phase=Phase.AMBIGUOUS,
-                channel=_CHANNEL_NAME,
+                channel=self.channel_name,
             ) from exc
         root = _as_str_dict(parsed)
         if root is None or "id" not in root or not isinstance(root["id"], str) or not root["id"].strip():
             raise ChannelError(
-                "[ArkAudio] 音色注册响应缺少 file id",
+                f"{self.log_prefix} 音色注册响应缺少 file id",
                 kind=FailureKind.PROVIDER_FAULT,
                 phase=Phase.AMBIGUOUS,
-                channel=_CHANNEL_NAME,
+                channel=self.channel_name,
             )
         return root["id"].strip()
 
@@ -336,9 +376,9 @@ class ArkAudioAPI:
             raise ChannelError.from_transport(
                 exc,
                 stage="result",
-                channel=_CHANNEL_NAME,
+                channel=self.channel_name,
                 code="ARK_AUDIO_DOWNLOAD_ERROR",
-                message=f"[ArkAudio] 下载产物失败({label}): {exc}",
+                message=f"{self.log_prefix} 下载产物失败({label}): {exc}",
                 user_message="音频产物下载失败，请稍后重试。",
             ) from exc
 
@@ -349,10 +389,10 @@ class ArkAudioAPI:
             blob = _as_str_dict(item)
             if blob is None or "url" not in blob or not isinstance(blob["url"], str) or not blob["url"].strip():
                 raise ChannelError(
-                    f"[ArkAudio] 第 {index + 1} 条音轨缺少下载地址",
+                    f"{self.log_prefix} 第 {index + 1} 条音轨缺少下载地址",
                     kind=FailureKind.PROVIDER_FAULT,
                     phase=Phase.ACCEPTED,
-                    channel=_CHANNEL_NAME,
+                    channel=self.channel_name,
                 )
             audio_url = blob["url"].strip()
             track_type = blob["type"].strip() if "type" in blob and isinstance(blob["type"], str) else ""

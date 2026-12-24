@@ -19,17 +19,9 @@ from ...utils.backends.minimax.config import (
     is_minimax_model_enabled,
 )
 from ...utils.mappers.qwen_tts_billing import QWEN_INSTRUCTION_LIMIT, qwen_weighted_chars
-from ...utils.backends.ark_audio.config import (
-    ark_audio_disabled_reason,
-    is_ark_audio_model_enabled,
-)
 from ...utils.backends.dashscope.config import (
     dashscope_disabled_reason,
     is_dashscope_model_enabled,
-)
-from ...utils.backends.doubao_tts.config import (
-    doubao_tts_disabled_reason,
-    is_doubao_tts_model_enabled,
 )
 from ...utils.backends.gemini_image.config import (
     gemini_disabled_reason,
@@ -206,16 +198,15 @@ class DoubaoSeedAudio15Model(SpeechPipelineModel):
         super().validate(request)
         validate_seed_audio_request(request, display_name=self.display_name)
 
-    async def check_available(self) -> bool:
-        if not is_ark_audio_model_enabled(self.name):
-            return False
-        return await super().check_available()
-
     async def unavailable_reason(self) -> str:
-        disabled = ark_audio_disabled_reason(self.name, self.display_name)
-        if disabled is not None:
-            return disabled
-        return await super().unavailable_reason()
+        notes: list[str] = []
+        for binding in self.channel_bindings():
+            if await binding.channel.check_available():
+                continue
+            notes.append(f"{binding.channel.name}: {await binding.channel.unavailable_reason()}")
+        if notes:
+            return f"{self.display_name} 不可用({'; '.join(notes)})"
+        return f"{self.display_name} 无可用供应商"
 
 
 class DoubaoSeedTts3Model(SpeechPipelineModel):
@@ -249,16 +240,15 @@ class DoubaoSeedTts3Model(SpeechPipelineModel):
         super().validate(request)
         validate_doubao_tts3_request(request, display_name=self.display_name)
 
-    async def check_available(self) -> bool:
-        if not is_doubao_tts_model_enabled(self.name):
-            return False
-        return await super().check_available()
-
     async def unavailable_reason(self) -> str:
-        disabled = doubao_tts_disabled_reason(self.name, self.display_name)
-        if disabled is not None:
-            return disabled
-        return await super().unavailable_reason()
+        notes: list[str] = []
+        for binding in self.channel_bindings():
+            if await binding.channel.check_available():
+                continue
+            notes.append(f"{binding.channel.name}: {await binding.channel.unavailable_reason()}")
+        if notes:
+            return f"{self.display_name} 不可用({'; '.join(notes)})"
+        return f"{self.display_name} 无可用供应商"
 
 
 __all__ = [

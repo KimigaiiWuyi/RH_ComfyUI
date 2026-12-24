@@ -116,6 +116,8 @@ def _extract_prompt_for_wire(body: dict[str, object]) -> str | None:
 class DoubaoTts3API:
     """豆包语音合成大模型 3.0 HTTP 客户端。"""
 
+    channel_name: str = _CHANNEL_NAME
+
     def is_configured(self) -> bool:
         creds = doubao_tts_credentials()
         return bool(creds.enabled and creds.api_key and creds.base_url)
