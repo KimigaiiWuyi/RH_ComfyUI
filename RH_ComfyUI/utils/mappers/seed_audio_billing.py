@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Literal
 
 from ..core.types import MediaKind, ContentItemType
@@ -19,6 +20,103 @@ from ...core.telemetry.cost_units import extract_mp4_duration_seconds
 
 SeedAudioTaskMode = Literal["text_to_audio", "reference", "separate", "dubbing"]
 
+_NON_AUDIO_MENTION_RE = re.compile(r"\[@参考(视频|图片)\d+\]")
+_LEADING_MENTION_RE = re.compile(r"^(?:\s*\[@参考(?:视频|图片)\d+\])+(?:\s+|[,，:：、]+\s*)")
+_TRAILING_MENTION_RE = re.compile(r"\s+(?:\[@参考(?:视频|图片)\d+\]\s*)+$")
+_EMPTY_JSON_ARRAY_RE = re.compile(r"^\[\s*\]$")
+_INLINE_SPACE_RE = re.compile(r"[ \t]{2,}")
+_INLINE_EOL_RE = re.compile(r"[ \t]+\n")
+_BLANK_LINE_RE = re.compile(r"\n{3,}")
+_REFERENCE_ROLES: frozenset[str] = frozenset({"reference_video", "reference_audio", "reference_image"})
+
+
+def _collapse_prompt_spacing(text: str) -> str:
+    cleaned = _INLINE_SPACE_RE.sub(" ", text)
+    cleaned = _INLINE_EOL_RE.sub("\n", cleaned)
+    return _BLANK_LINE_RE.sub("\n\n", cleaned).strip()
+
+
+def normalize_seed_audio_non_audio_mentions(prompt: str) -> str:
+    """规范化 [@参考视频N]/[@参考图片N]:纯提及或首尾独立附着剥离,其余转为「该视频/该图片」。"""
+    if not prompt or not _NON_AUDIO_MENTION_RE.search(prompt):
+        return prompt
+    if not _collapse_prompt_spacing(_NON_AUDIO_MENTION_RE.sub("", prompt)):
+        return ""
+
+    # 仅剥离首尾独立附着(首部后接空白/顿逗冒号、尾部前接空白);句中或紧贴实词保留指代避免残句
+    trimmed = _LEADING_MENTION_RE.sub("", prompt)
+    trimmed = _TRAILING_MENTION_RE.sub("", trimmed)
+    replaced = _NON_AUDIO_MENTION_RE.sub(
+        lambda m: "该视频" if m.group(1) == "视频" else "该图片",
+        trimmed,
+    )
+    return _collapse_prompt_spacing(replaced)
+
+
+def is_empty_glossary_value(raw: object) -> bool:
+    """判断 glossaries 入参是否为空(None / [] / 空白串 / '[]')。"""
+    if raw is None:
+        return True
+    if isinstance(raw, list):
+        return len(raw) == 0
+    if isinstance(raw, str):
+        text = raw.strip()
+        return not text or bool(_EMPTY_JSON_ARRAY_RE.match(text))
+    return False
+
+
+def resolve_seed_audio_dubbing_config(params: dict[str, object]) -> dict[str, object]:
+    """合并 dubbing_config 与顶层翻配参数(含扁平 custom_subtitle_url),校验与计费共用。"""
+    cfg: dict[str, object] = {}
+    if "dubbing_config" in params:
+        raw_cfg = _as_dict(params["dubbing_config"])
+        if raw_cfg is not None:
+            cfg.update(raw_cfg)
+    for key in ("target_language", "dialogue_enhancement", "custom_subtitle", "glossaries"):
+        if key not in params or params[key] is None:
+            continue
+        if key in cfg and not (key == "glossaries" and is_empty_glossary_value(cfg[key])):
+            continue
+        val = params[key]
+        if key == "glossaries" and is_empty_glossary_value(val):
+            continue
+        if isinstance(val, str) and not val.strip():
+            continue
+        if isinstance(val, list) and not val:
+            continue
+        cfg[key] = val
+    if "custom_subtitle" not in cfg and "custom_subtitle_url" in params:
+        raw_url = params["custom_subtitle_url"]
+        if isinstance(raw_url, str) and raw_url.strip():
+            cfg["custom_subtitle"] = {"format": "srt", "url": raw_url.strip()}
+    return cfg
+
+
+def has_meaningful_dubbing_config(cfg: dict[str, object]) -> bool:
+    """判断翻配配置是否含有效项(忽略空值、空 glossaries='[]' 与默认 dialogue_enhancement='off')。"""
+    for key, val in cfg.items():
+        if val is None:
+            continue
+        if key == "glossaries":
+            if not is_empty_glossary_value(val):
+                return True
+            continue
+        if key == "dialogue_enhancement":
+            if isinstance(val, str) and val.strip().lower() in ("", "off"):
+                continue
+            return True
+        if isinstance(val, str):
+            if val.strip():
+                return True
+            continue
+        if isinstance(val, (dict, list)):
+            if len(val) > 0:
+                return True
+            continue
+        return True
+    return False
+
+
 SEED_AUDIO_TEXT_POINTS_PER_MIN: int = 100
 SEED_AUDIO_REF_NO_VIDEO_POINTS_PER_MIN: int = 100
 SEED_AUDIO_REF_VIDEO_POINTS_PER_MIN: int = 600
@@ -26,7 +124,6 @@ SEED_AUDIO_DUBBING_POINTS_PER_MIN: int = 400
 SEED_AUDIO_SEPARATE_POINTS_PER_MIN: int = 35
 
 _MS_PER_MIN: int = 60_000
-_VALID_MODES: frozenset[str] = frozenset({"text_to_audio", "reference", "separate", "dubbing"})
 _DEFAULT_VIDEO_SEC: float = 15.0
 _DEFAULT_SEPARATE_SEC: float = 30.0
 _DEFAULT_SEPARATE_TRACKS: int = 3
@@ -129,12 +226,18 @@ def _has_dubbing_role(request: GenerationRequest) -> bool:
     return False
 
 
-def _has_dubbing_params(params: dict[str, object]) -> bool:
-    if "dubbing_config" in params and isinstance(params["dubbing_config"], dict) and params["dubbing_config"]:
-        return True
-    if "target_language" in params and isinstance(params["target_language"], str) and params["target_language"].strip():
-        return True
+def _has_reference_role(request: GenerationRequest) -> bool:
+    for ref in (*request.video_refs, *request.audio_refs):
+        if (ref.role or "").strip().lower() in _REFERENCE_ROLES:
+            return True
+    for item in request.ordered_content:
+        if (item.role or "").strip().lower() in _REFERENCE_ROLES:
+            return True
     return False
+
+
+def _has_dubbing_params(params: dict[str, object]) -> bool:
+    return has_meaningful_dubbing_config(resolve_seed_audio_dubbing_config(params))
 
 
 def resolve_seed_audio_task_mode(request: GenerationRequest) -> SeedAudioTaskMode:
@@ -156,7 +259,10 @@ def resolve_seed_audio_task_mode(request: GenerationRequest) -> SeedAudioTaskMod
         return "dubbing"
     if request.source_audio is not None or request.audio_payload is not None or _has_separate_role(request):
         return "separate"
-    if _has_video_input(request) and not (request.prompt or "").strip():
+    if _has_reference_role(request):
+        return "reference"
+    effective_prompt = normalize_seed_audio_non_audio_mentions(request.prompt or "").strip()
+    if _has_video_input(request) and not effective_prompt:
         return "dubbing"
     if (
         _has_image_input(request)
@@ -316,6 +422,10 @@ __all__ = [
     "SEED_AUDIO_REF_VIDEO_POINTS_PER_MIN",
     "SEED_AUDIO_DUBBING_POINTS_PER_MIN",
     "SEED_AUDIO_SEPARATE_POINTS_PER_MIN",
+    "normalize_seed_audio_non_audio_mentions",
+    "is_empty_glossary_value",
+    "resolve_seed_audio_dubbing_config",
+    "has_meaningful_dubbing_config",
     "resolve_seed_audio_task_mode",
     "seed_audio_rate_per_min",
     "points_for_duration_ms",

@@ -261,6 +261,23 @@ points  = ceil(seconds × rate × 100)   # 1 元 = 100 积分,最小 1
 
 **公式**:`points = (char_count × 350 + 9_999) // 10_000`,即 3.5 元/万字符,最小 1 积分。
 
+### 15.2.7b 多模态音频 — 按任务模式与 `usage.duration_ms` 精确折算(`doubao-seed-audio-1.5`)
+
+**源码**:`utils/mappers/seed_audio_billing.py`
+
+1 元 = 100 积分,按响应 `usage.duration_ms`(严禁使用 `final_duration_ms`)精确到毫秒向上取整,最少 1 积分:
+
+| 任务模式 / 形态 | 单价(元/分钟) | 单价(积分/分钟) | 预扣时长来源 |
+|---|---|---|---|
+| `text_to_audio`(文生音频) | 1.00 | 100 | `duration` 或 prompt 字符估算(≈4 字/秒) |
+| `reference` 无视频(TA2A / TI2A) | 1.00 | 100 | 同上 |
+| `reference` 含视频(TV2A / TAV2A) | 6.00 | 600 | `input_video_duration` / MP4 头时长 / `duration` / 默认 15s |
+| `dubbing`(视频翻配) | 4.00 | 400 | 同上(倍速/人声增强均无额外计费) |
+| `separate`(音频分轨) | 0.35 | 35 | `input_audio_duration` / 音频头时长 / `duration` / 默认 30s × `track_count`(默认 3 轨) |
+
+- **后结算(`settle_model_cost`)**:`core/billing/settle.py` 的 `request_from_settle_payload` 会还原 `task_mode`、`target_language`、`dialogue_enhancement`、`dubbing_config`、`custom_subtitle`/`custom_subtitle_url`、`glossaries`、`voice_id` 以及强类型 `MediaRef` 列表(`video_refs`/`audio_refs`,保留 `role` 与 `duration_seconds`)、`source_audio`/`audio_payload`/`images`(并按模态优先展平 `ordered_content` / wire `content[]`,同时提取其中的 `text` 项补足 `prompt` 并保留 `ContentItem.role`),保证离线/延迟调用 `settle_model_cost(..., params=...)` 与真实上游 wire 体回算均命中正确的档位单价。
+- **point_range**:`(1, 3600)`(1 积分 ~ 6 分钟含视频参考 6 × 600)。
+
 ### 15.2.8 语音识别 — 按输入音频时长
 
 **代表模型**:`fish_asr`
@@ -470,3 +487,4 @@ for m in model_registry.by_modality(__import__('RH_ComfyUI.utils.core.request', 
 | 2026-08 | seedance 2.0/2.5 | 有输入最低按 4s 计;金额先四舍五入到分;480p=856×480;2.5 开放 1080p(77/46) | 对齐火山方舟价表 |
 | 2026-10 | banana2 / banana2.1 | 2 保持 60 美元曲线;2.1 单独 30 美元曲线(4K=3780 tokens) | 两个模型并存,价格不同 |
 | 2026-10 | banana2 / banana2.1 | 成功后按 usage_metadata 分项结算(输入 / 出图 / 文本与思考) | 厂商回传 token,预扣仍只按输出档 |
+| 2026-12 | doubao-seed-audio-1.5 | 补齐 5 档任务计费 + `settle_model_cost` 多模态字段还原(`task_mode`/`video_refs`/`ordered_content` 等) | 对齐火山方舟音频生成刊例价与离线后结算 |

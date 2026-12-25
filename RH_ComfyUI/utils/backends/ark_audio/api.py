@@ -166,6 +166,9 @@ class ArkAudioAPI:
     def _generate_url(self, base_url: str) -> str:
         return f"{base_url}/contents/generations"
 
+    def _files_url(self, base_url: str) -> str:
+        return f"{base_url}/files"
+
     def _check_root_error(self, root: dict[str, object]) -> None:
         if "error" not in root:
             return
@@ -274,7 +277,7 @@ class ArkAudioAPI:
         video_bytes: bytes | None = None
         if "video_url" in content and isinstance(content["video_url"], str) and content["video_url"].strip():
             video_url = content["video_url"].strip()
-            video_bytes = await self._download_asset(video_url, label="ArkAudio video")
+            video_bytes = await self._download_asset(video_url, label=f"{self.channel_name} video")
 
         subtitles = await self._download_subtitles(content)
 
@@ -315,7 +318,7 @@ class ArkAudioAPI:
     ) -> str:
         """通过方舟 Files API 注册自有音色(purpose=voice),返回 file-v-... ID。"""
         base_url, api_key = self._require_credentials()
-        url = f"{base_url}/files"
+        url = self._files_url(base_url)
         mime = "audio/wav" if filename.lower().endswith(".wav") else "audio/mpeg"
         form_data: dict[str, str] = {
             "purpose": "voice",
@@ -360,7 +363,15 @@ class ArkAudioAPI:
                 channel=self.channel_name,
             ) from exc
         root = _as_str_dict(parsed)
-        if root is None or "id" not in root or not isinstance(root["id"], str) or not root["id"].strip():
+        if root is None:
+            raise ChannelError(
+                f"{self.log_prefix} 音色注册响应根节点不是 JSON 对象",
+                kind=FailureKind.PROVIDER_FAULT,
+                phase=Phase.AMBIGUOUS,
+                channel=self.channel_name,
+            )
+        self._check_root_error(root)
+        if "id" not in root or not isinstance(root["id"], str) or not root["id"].strip():
             raise ChannelError(
                 f"{self.log_prefix} 音色注册响应缺少 file id",
                 kind=FailureKind.PROVIDER_FAULT,
@@ -398,7 +409,7 @@ class ArkAudioAPI:
             track_type = blob["type"].strip() if "type" in blob and isinstance(blob["type"], str) else ""
             desc = blob["description"].strip() if "description" in blob and isinstance(blob["description"], str) else ""
             async with sem:
-                raw_bytes = await self._download_asset(audio_url, label=f"ArkAudio track {index}")
+                raw_bytes = await self._download_asset(audio_url, label=f"{self.channel_name} track {index}")
             return ArkAudioTrack(data=raw_bytes, url=audio_url, track_type=track_type, description=desc)
 
         return list(await asyncio.gather(*(_one(item, idx) for idx, item in enumerate(raw_audios))))
@@ -427,7 +438,7 @@ class ArkAudioAPI:
 
         async def _one(fmt: str, sub_url: str, is_source: bool) -> ArkSubtitleAsset:
             async with sem:
-                raw_bytes = await self._download_asset(sub_url, label=f"ArkAudio subtitle {fmt}")
+                raw_bytes = await self._download_asset(sub_url, label=f"{self.channel_name} subtitle {fmt}")
             return ArkSubtitleAsset(format=fmt, url=sub_url, data=raw_bytes, is_source=is_source)
 
         return list(await asyncio.gather(*(_one(fmt, sub_url, is_src) for fmt, sub_url, is_src in specs)))

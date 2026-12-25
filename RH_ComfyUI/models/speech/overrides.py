@@ -23,6 +23,7 @@ from ...utils.backends.dashscope.config import (
     dashscope_disabled_reason,
     is_dashscope_model_enabled,
 )
+from ...utils.mappers.seed_audio_billing import normalize_seed_audio_non_audio_mentions
 from ...utils.backends.gemini_image.config import (
     gemini_disabled_reason,
     is_gemini_model_enabled,
@@ -193,6 +194,13 @@ class DoubaoSeedAudio15Model(SpeechPipelineModel):
             weaknesses=["非流式模型,不适合实时对话", "参考图片不能与音视频同传"],
             languages=["zh", "en", "ja", "ko", "de", "fr", "es-MX", "pt-BR"],
         )
+
+    def normalize(self, request: GenerationRequest) -> GenerationRequest:
+        """规范化 [@参考视频N]/[@参考图片N](纯提及剥离,句中转「该视频/该图片」),保留 @音频N。"""
+        request = super().normalize(request)
+        if request.prompt:
+            request.prompt = normalize_seed_audio_non_audio_mentions(request.prompt)
+        return request
 
     def validate(self, request: GenerationRequest) -> None:
         super().validate(request)

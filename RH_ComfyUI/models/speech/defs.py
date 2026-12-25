@@ -30,10 +30,14 @@ from ...utils.mappers.qwen_tts import qwen_tts_mapper_for as _qwen_tts_mapper_fo
 from ...utils.mappers.gemini_tts import gemini_tts_mapper_for as _gemini_tts_mapper_for
 from ...utils.mappers.seed_audio import (
     SEED_AUDIO_SAMPLE_RATES,
+    SEED_AUDIO_INCLUDE_TITLES,
     SEED_AUDIO_OUTPUT_FORMATS,
     SEED_AUDIO_INCLUDE_OPTIONS,
     SEED_AUDIO_DUBBING_LANGUAGES,
     SEED_AUDIO_DIALOGUE_ENHANCEMENT,
+    SEED_AUDIO_OUTPUT_FORMAT_TITLES,
+    SEED_AUDIO_DUBBING_LANGUAGE_TITLES,
+    SEED_AUDIO_DIALOGUE_ENHANCEMENT_TITLES,
     seed_audio_mapper_for as _seed_audio_mapper_for,
 )
 from ...utils.mappers.doubao_tts3 import (
@@ -889,11 +893,12 @@ class DoubaoSeedAudio15Def(DoubaoSeedAudio15Model):
                     type=PortType.STRING,
                     required=False,
                     title="固定音色ID",
-                    description="预置音色(speaker://<id>)或已注册音色(file://<file-v-...>),占用6段参考音频额度",
+                    description="预置音色(speaker://<id>)或已注册音色(file://<file-v-...>),支持逗号分隔多个,共占6段额度",
                 ),
                 "output_format": PortSpec(
                     type=PortType.ENUM,
                     values=list(SEED_AUDIO_OUTPUT_FORMATS),
+                    value_titles=dict(SEED_AUDIO_OUTPUT_FORMAT_TITLES),
                     default="wav",
                     required=False,
                     title="输出格式",
@@ -939,6 +944,7 @@ class DoubaoSeedAudio15Def(DoubaoSeedAudio15Model):
                     item_type=PortType.STRING,
                     required=False,
                     values=list(SEED_AUDIO_INCLUDE_OPTIONS),
+                    value_titles=dict(SEED_AUDIO_INCLUDE_TITLES),
                     title="附加产物",
                     description=(
                         "可选 video_url / subtitles.srt / subtitles.jsonl / "
@@ -948,6 +954,7 @@ class DoubaoSeedAudio15Def(DoubaoSeedAudio15Model):
                 "target_language": PortSpec(
                     type=PortType.ENUM,
                     values=list(SEED_AUDIO_DUBBING_LANGUAGES),
+                    value_titles=dict(SEED_AUDIO_DUBBING_LANGUAGE_TITLES),
                     required=False,
                     title="翻配目标语种",
                     description="仅视频翻配任务生效,支持 30 种目标语言",
@@ -955,10 +962,23 @@ class DoubaoSeedAudio15Def(DoubaoSeedAudio15Model):
                 "dialogue_enhancement": PortSpec(
                     type=PortType.ENUM,
                     values=list(SEED_AUDIO_DIALOGUE_ENHANCEMENT),
+                    value_titles=dict(SEED_AUDIO_DIALOGUE_ENHANCEMENT_TITLES),
                     default="off",
                     required=False,
                     title="人声增强",
                     description="视频翻配人声增强档位(off/low/medium/high,无额外计费)",
+                ),
+                "custom_subtitle_url": PortSpec(
+                    type=PortType.STRING,
+                    required=False,
+                    title="外部字幕 (SRT)",
+                    description="视频翻配外部目标语言 SRT 链接(HTTP(S) / TOS,与术语词互斥)",
+                ),
+                "glossaries": PortSpec(
+                    type=PortType.TEXT,
+                    required=False,
+                    title="术语词 / 热词",
+                    description="视频翻配术语词表(每行「源词=译法」或热词,最多20条,与外部字幕互斥)",
                 ),
                 "watermark": PortSpec(
                     type=PortType.BOOLEAN,

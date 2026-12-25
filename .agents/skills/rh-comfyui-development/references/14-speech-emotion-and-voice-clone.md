@@ -127,3 +127,12 @@ class FishTtsModel(SpeechPipelineModel):
 4. `models/speech/defs.py` 加定义类(端口含 `prompt` + 可选 `reference_audio`/`mood`/`speed`)→ `ALL_MODELS`;
 5. 需要克隆就复用 `RHVoiceCloneCache`(换 `provider` 值即可);配置键加进 `service_config.py`;
 6. `python -m pytest tests/ -q` + `ruff check`。
+
+## 14.8 多模式音频模型约定(`Doubao-Seed-Audio-1.5`)
+
+`doubao-seed-audio-1.5` 覆盖文生音频 / 多模态参考 / 音频分轨 / 视频翻配四类互斥任务,与常规 TTS 有四点差异:
+
+1. **提及归一化(`models/speech/overrides.py` & `seed_audio_billing.py`)**:声明 `audio_mention_template = "@音频{index}"` 把 `[@参考音频N]` 转为 `@音频N` 供多音色提示词绑定;同时共用 `normalize_seed_audio_non_audio_mentions()` 处理 `[@参考视频N]` / `[@参考图片N]`(纯提及或首尾独立附着剥离为空,句中及紧贴实词提及转为「该视频/该图片」避免残句),保证 `estimate_model_points` 与 `dispatch` 的 `auto` 模式判定一致。
+2. **扁平化与容错(`utils/mappers/seed_audio.py`)**:`custom_subtitle_url` 自动折叠进 `dubbing_config.custom_subtitle`、`glossaries` 兼容 `list[dict]` / JSON 数组 / 逐行 `源词=译法` 文本(≤20 条、单词 ≤50 字、`=`/`->`/`=>` 为分隔符且不切冒号热词)、`voice_id` 支持逗号/换行分隔多音色(含 `data:`/`http(s)://` 时仅在 URI 边界拆分以免破坏 query/base64)、默认值 `dialogue_enhancement="off"` 与空 `"[]"` / `"[ ]"` 在非适用模式下不误报校验失败。
+3. **枚举展示标题(`defs.py`)**:`task_mode` / `output_format` / `target_language` / `dialogue_enhancement` / `include` 均声明 `value_titles`,调用方可直接据 schema 渲染中文标签而无需硬编码映射。
+4. **外部插件扩展(`utils/backends/ark_audio/api.py`)**:外部插件通道直接继承 `ArkAudioAPI`,仅覆写凭证、`_generate_url` / `_files_url`、`_check_root_error` 及实例属性 `channel_name` / `log_prefix` / `user_error_prefix`;`seed_audio_mapper` 会把 `api.channel_name` / `api.log_prefix` 透传到 `build_seed_audio_payload`,保证外链失败归属到实际通道而非写死 `ark_audio`。

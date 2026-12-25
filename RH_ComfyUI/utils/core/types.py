@@ -382,6 +382,7 @@ class MediaRef:
     # token such as ``volcengine``. A provider may send its own entry instead of
     # re-hosting ``url`` / ``data``. Unknown tokens are ignored.
     asset_uris: dict[str, str] = field(default_factory=dict)
+    duration_seconds: Optional[float] = None
 
     def __post_init__(self) -> None:
         # 自动把 str 转为 MediaKind enum

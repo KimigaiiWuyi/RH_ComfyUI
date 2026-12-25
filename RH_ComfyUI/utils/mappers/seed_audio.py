@@ -10,19 +10,33 @@
 
 from __future__ import annotations
 
+import re
+import json
 import base64
+from dataclasses import dataclass
 from collections.abc import Callable, Awaitable
 
 from ..core.types import MediaRef, MediaKind, NodeOutput, ContentItemType, sniff_mime_for_kind_known
 from ..core.request import GenerationRequest
 from ...core.media_host import MediaPublishError, materialize
 from ...core.base.errors import ChannelError, ValidationError
-from .seed_audio_billing import SeedAudioTaskMode, resolve_seed_audio_task_mode
+from .seed_audio_billing import (
+    SeedAudioTaskMode,
+    resolve_seed_audio_task_mode,
+    has_meaningful_dubbing_config,
+    resolve_seed_audio_dubbing_config,
+)
 from ...core.channels.failure import Phase, FailureKind
 from ..backends.ark_audio.api import ArkAudioAPI
 from ..backends.ark_audio.config import ARK_AUDIO_UPSTREAM_MODEL
 
 SEED_AUDIO_OUTPUT_FORMATS: tuple[str, ...] = ("wav", "mp3", "pcm", "ogg_opus")
+SEED_AUDIO_OUTPUT_FORMAT_TITLES: dict[str, str] = {
+    "wav": "WAV",
+    "mp3": "MP3",
+    "pcm": "PCM",
+    "ogg_opus": "OGG Opus",
+}
 SEED_AUDIO_SAMPLE_RATES: tuple[int, ...] = (8000, 16000, 24000, 32000, 44100, 48000)
 
 SEED_AUDIO_DUBBING_LANGUAGES: tuple[str, ...] = (
@@ -57,8 +71,46 @@ SEED_AUDIO_DUBBING_LANGUAGES: tuple[str, ...] = (
     "ro",
     "hi",
 )
+SEED_AUDIO_DUBBING_LANGUAGE_TITLES: dict[str, str] = {
+    "zh": "中文",
+    "en": "英语",
+    "ja": "日语",
+    "ko": "韩语",
+    "de": "德语",
+    "fr": "法语",
+    "pt-BR": "葡语(巴西)",
+    "th": "泰语",
+    "id": "印尼语",
+    "vi": "越南语",
+    "ms": "马来语",
+    "fil": "菲律宾语",
+    "it": "意大利语",
+    "ru": "俄语",
+    "nl": "荷兰语",
+    "pl": "波兰语",
+    "tr": "土耳其语",
+    "sv": "瑞典语",
+    "es-ES": "西语(西班牙)",
+    "es-MX": "西语(墨西哥)",
+    "ar": "阿拉伯语",
+    "pt-PT": "葡语(葡萄牙)",
+    "fi": "芬兰语",
+    "da": "丹麦语",
+    "no": "挪威语",
+    "cs": "捷克语",
+    "hu": "匈牙利语",
+    "el": "希腊语",
+    "ro": "罗马尼亚语",
+    "hi": "印地语",
+}
 
 SEED_AUDIO_DIALOGUE_ENHANCEMENT: tuple[str, ...] = ("off", "low", "medium", "high")
+SEED_AUDIO_DIALOGUE_ENHANCEMENT_TITLES: dict[str, str] = {
+    "off": "关闭",
+    "low": "轻度",
+    "medium": "中度",
+    "high": "强力",
+}
 
 SEED_AUDIO_INCLUDE_OPTIONS: tuple[str, ...] = (
     "video_url",
@@ -67,6 +119,19 @@ SEED_AUDIO_INCLUDE_OPTIONS: tuple[str, ...] = (
     "subtitles_source.srt",
     "subtitles_source.jsonl",
 )
+SEED_AUDIO_INCLUDE_TITLES: dict[str, str] = {
+    "video_url": "配音成品视频",
+    "subtitles.srt": "目标字幕 (SRT)",
+    "subtitles.jsonl": "目标字幕 (JSONL)",
+    "subtitles_source.srt": "源语言字幕 (SRT)",
+    "subtitles_source.jsonl": "源语言字幕 (JSONL)",
+}
+
+_VOICE_SPLIT_RE = re.compile(r"[,，;；]+")
+_VOICE_URI_SPLIT_RE = re.compile(r"[,，;；]+\s*(?=(?:data:|https?://|speaker://|file://|file-))", re.IGNORECASE)
+_VOICE_URI_CONTAINS_RE = re.compile(r"(?:data:|https?://)", re.IGNORECASE)
+_GLOSSARY_PAIR_RE = re.compile(r"\s*(?:->|=>|=)\s*")
+_JSON_ARRAY_START_RE = re.compile(r"^\[\s*[\{\"]")
 
 _GENERATION_INCLUDES: frozenset[str] = frozenset({"subtitles.srt", "subtitles.jsonl"})
 _VIDEO_REF_INCLUDES: frozenset[str] = frozenset({"video_url", "subtitles.srt", "subtitles.jsonl"})
@@ -74,6 +139,7 @@ _DUBBING_INCLUDES: frozenset[str] = frozenset(SEED_AUDIO_INCLUDE_OPTIONS)
 _MAX_PROMPT_CHARS: int = 10_000
 _MAX_REF_AUDIOS: int = 6
 _MAX_GLOSSARIES: int = 20
+_MAX_GLOSSARY_TERM_CHARS: int = 50
 _MAX_REF_AUDIO_BYTES: int = 15 * 1024 * 1024
 _MAX_SEPARATE_AUDIO_BYTES: int = 90 * 1024 * 1024
 _MAX_REF_IMAGE_BYTES: int = 10 * 1024 * 1024
@@ -119,25 +185,42 @@ def _parse_include(params: dict[str, object]) -> list[str]:
 def _format_voice_uri(raw: str) -> str:
     """归一化固定音色引用:支持 speaker:// / file:// / 裸 file-v-... / 裸 speaker_id。"""
     token = raw.strip()
-    if token.startswith(("speaker://", "file://", "http://", "https://", "data:")):
+    lower = token.lower()
+    if lower.startswith(("speaker://", "file://", "http://", "https://", "data:")):
         return token
-    if token.startswith("file-"):
+    if lower.startswith("file-"):
         return f"file://{token}"
     return f"speaker://{token}"
+
+
+def _split_voice_tokens(raw: str) -> list[str]:
+    """拆分多音色字符串;含 data:/http(s):// 的行仅在 URI 边界处拆分以免破坏参数或 base64。"""
+    tokens: list[str] = []
+    for raw_line in raw.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        splitter = _VOICE_URI_SPLIT_RE if _VOICE_URI_CONTAINS_RE.search(line) else _VOICE_SPLIT_RE
+        for part in splitter.split(line):
+            cleaned = part.strip()
+            if cleaned:
+                tokens.append(cleaned)
+    return tokens
 
 
 def _collect_speaker_uris(request: GenerationRequest) -> list[str]:
     uris: list[str] = []
     if isinstance(request.voice_id, str) and request.voice_id.strip():
-        uris.append(_format_voice_uri(request.voice_id))
+        for part in _split_voice_tokens(request.voice_id):
+            uris.append(_format_voice_uri(part))
     params = request.params
     if "speaker_ids" in params:
         raw = params["speaker_ids"]
         if isinstance(raw, str) and raw.strip():
-            for part in raw.split(","):
-                if part.strip():
-                    uris.append(_format_voice_uri(part))
+            for part in _split_voice_tokens(raw):
+                uris.append(_format_voice_uri(part))
         elif isinstance(raw, list):
+            # list[str] 已按元素分界,不再对单个元素按 ,/; 拆分(避免拆坏 URL 或 data URI)
             for item in raw:
                 if isinstance(item, str) and item.strip():
                     uris.append(_format_voice_uri(item))
@@ -213,39 +296,141 @@ def _resolve_sample_rate(params: dict[str, object], output_format: str) -> int:
     return parsed
 
 
-def _resolve_speech_rate(request: GenerationRequest) -> tuple[int, bool]:
-    """解析语速 speech_rate([-50, 100]);返回 (值, 是否显式设置非零)。"""
+def _resolve_speech_rate(request: GenerationRequest) -> int:
+    """解析语速 speech_rate([-50, 100]);未传时按 request.speed 折算。"""
     params = request.params
     if "speech_rate" in params and params["speech_rate"] is not None:
         val = _as_int(params["speech_rate"])
         if val is None:
             raise ValidationError(f"speech_rate 必须为整数,当前: {params['speech_rate']!r}")
-        return (val, True)
+        return val
     if request.speed != 1.0:
-        mapped = int(round((request.speed - 1.0) * 100.0))
-        return (mapped, True)
-    return (0, False)
+        return int(round((request.speed - 1.0) * 100.0))
+    return 0
 
 
-def _resolve_dubbing_config(params: dict[str, object]) -> dict[str, object]:
-    """合并 dubbing_config 与顶层翻配参数(target_language / dialogue_enhancement / custom_subtitle / glossaries)。"""
-    cfg: dict[str, object] = {}
-    if "dubbing_config" in params:
-        raw_cfg = _as_dict(params["dubbing_config"])
-        if raw_cfg is not None:
-            cfg.update(raw_cfg)
-    for key in ("target_language", "dialogue_enhancement", "custom_subtitle", "glossaries"):
-        if key in params and params[key] is not None and key not in cfg:
-            cfg[key] = params[key]
-    return cfg
-
-
-def validate_seed_audio_request(
+def _resolve_prosody_rates(
     request: GenerationRequest,
     *,
     display_name: str = "Doubao-Seed-Audio-1.5",
-) -> SeedAudioTaskMode:
-    """无网络、无副作用校验 Seed-Audio-1.5 的所有跨字段约束,返回解析后的任务模式。"""
+) -> tuple[int, int, int]:
+    """解析并校验 (speech_rate, loudness_rate, pitch_rate)。"""
+    params = request.params
+    speech_rate = _resolve_speech_rate(request)
+    loudness_raw = params["loudness_rate"] if "loudness_rate" in params else None
+    pitch_raw = params["pitch_rate"] if "pitch_rate" in params else None
+    loudness_rate = _as_int(loudness_raw) if loudness_raw is not None else 0
+    pitch_rate = _as_int(pitch_raw) if pitch_raw is not None else 0
+    if loudness_raw is not None and loudness_rate is None:
+        raise ValidationError(f"{display_name} loudness_rate 必须为整数")
+    if pitch_raw is not None and pitch_rate is None:
+        raise ValidationError(f"{display_name} pitch_rate 必须为整数")
+    assert loudness_rate is not None and pitch_rate is not None
+
+    if not (-50 <= speech_rate <= 100):
+        raise ValidationError(f"{display_name} speech_rate 须在 [-50, 100],当前 {speech_rate}")
+    if not (-50 <= loudness_rate <= 100):
+        raise ValidationError(f"{display_name} loudness_rate 须在 [-50, 100],当前 {loudness_rate}")
+    if not (-12 <= pitch_rate <= 12):
+        raise ValidationError(f"{display_name} pitch_rate 须在 [-12, 12],当前 {pitch_rate}")
+    return (speech_rate, loudness_rate, pitch_rate)
+
+
+def _validate_glossary_term(term: str, *, field_name: str, display_name: str) -> str:
+    cleaned = term.strip()
+    if len(cleaned) > _MAX_GLOSSARY_TERM_CHARS:
+        raise ValidationError(
+            f"{display_name} glossaries.{field_name} 单个词长度不能超过 {_MAX_GLOSSARY_TERM_CHARS} 字符"
+        )
+    return cleaned
+
+
+def _parse_glossaries(raw: object, *, display_name: str = "Doubao-Seed-Audio-1.5") -> list[dict[str, str]]:
+    """解析术语词/热词列表:支持 list[dict]、JSON 数组文本或逐行「源词=目标词 / 热词」。"""
+    items: list[object] | None = None
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return []
+        if text.startswith("["):
+            try:
+                decoded: object = json.loads(text)
+            except ValueError as exc:
+                if _JSON_ARRAY_START_RE.match(text):
+                    raise ValidationError(f"{display_name} glossaries JSON 解析失败: {exc}") from exc
+            else:
+                if not isinstance(decoded, list):
+                    raise ValidationError(f"{display_name} glossaries 必须为数组或多行词表")
+                items = decoded
+        if items is None:
+            parsed_lines: list[dict[str, str]] = []
+            for raw_line in text.splitlines():
+                line = raw_line.strip()
+                if not line:
+                    continue
+                parts = _GLOSSARY_PAIR_RE.split(line, maxsplit=1)
+                src = _validate_glossary_term(parts[0], field_name="source", display_name=display_name)
+                if not src:
+                    raise ValidationError(f"{display_name} glossaries 存在缺少源词的行: {line!r}")
+                entry: dict[str, str] = {"source": src}
+                if len(parts) == 2:
+                    tgt = _validate_glossary_term(parts[1], field_name="target", display_name=display_name)
+                    if not tgt:
+                        raise ValidationError(f"{display_name} glossaries 存在缺少目标词的行: {line!r}")
+                    entry["target"] = tgt
+                parsed_lines.append(entry)
+            if len(parsed_lines) > _MAX_GLOSSARIES:
+                raise ValidationError(f"{display_name} glossaries 最多传入 {_MAX_GLOSSARIES} 个词对")
+            return parsed_lines
+    elif isinstance(raw, list):
+        items = raw
+    else:
+        raise ValidationError(f"{display_name} glossaries 必须为数组或多行词表")
+
+    assert items is not None
+
+    if len(items) > _MAX_GLOSSARIES:
+        raise ValidationError(f"{display_name} glossaries 最多传入 {_MAX_GLOSSARIES} 个词对")
+    clean: list[dict[str, str]] = []
+    for idx, pair in enumerate(items):
+        pair_dict = _as_dict(pair)
+        src = pair_dict["source"] if pair_dict is not None and "source" in pair_dict else None
+        if not isinstance(src, str) or not src.strip():
+            raise ValidationError(f"{display_name} glossaries[{idx}] 缺少非空 source 字段")
+        entry = {"source": _validate_glossary_term(src, field_name="source", display_name=display_name)}
+        if pair_dict is not None and "target" in pair_dict:
+            tgt = pair_dict["target"]
+            if isinstance(tgt, str) and tgt.strip():
+                entry["target"] = _validate_glossary_term(tgt, field_name="target", display_name=display_name)
+        clean.append(entry)
+    return clean
+
+
+@dataclass(frozen=True)
+class _ValidatedSeedAudio:
+    mode: SeedAudioTaskMode
+    prompt: str
+    output_format: str
+    sample_rate: int
+    includes: list[str]
+    speech_rate: int
+    loudness_rate: int
+    pitch_rate: int
+    images: list[MediaRef]
+    videos: list[MediaRef]
+    audios: list[MediaRef]
+    speakers: list[str]
+    sep_audio: MediaRef | None
+    dubbing_cfg: dict[str, object]
+    glossaries: list[dict[str, str]]
+
+
+def _validate_and_parse_seed_audio(
+    request: GenerationRequest,
+    *,
+    display_name: str = "Doubao-Seed-Audio-1.5",
+) -> _ValidatedSeedAudio:
+    """单次完成跨字段校验与结构化解析,供 validate 与 build_seed_audio_payload 复用。"""
     params = request.params
     raw_mode = params["task_mode"] if "task_mode" in params else None
     if (
@@ -282,26 +467,9 @@ def validate_seed_audio_request(
     elif sample_rate not in SEED_AUDIO_SAMPLE_RATES:
         raise ValidationError(f"{display_name} 不支持采样率 {sample_rate},可选: {list(SEED_AUDIO_SAMPLE_RATES)}")
 
-    speech_rate, speech_rate_set = _resolve_speech_rate(request)
-    loudness_raw = params["loudness_rate"] if "loudness_rate" in params else None
-    pitch_raw = params["pitch_rate"] if "pitch_rate" in params else None
-    loudness_rate = _as_int(loudness_raw) if loudness_raw is not None else 0
-    pitch_rate = _as_int(pitch_raw) if pitch_raw is not None else 0
-    if loudness_raw is not None and loudness_rate is None:
-        raise ValidationError(f"{display_name} loudness_rate 必须为整数")
-    if pitch_raw is not None and pitch_rate is None:
-        raise ValidationError(f"{display_name} pitch_rate 必须为整数")
-    assert loudness_rate is not None and pitch_rate is not None
-
-    if not (-50 <= speech_rate <= 100):
-        raise ValidationError(f"{display_name} speech_rate 须在 [-50, 100],当前 {speech_rate}")
-    if not (-50 <= loudness_rate <= 100):
-        raise ValidationError(f"{display_name} loudness_rate 须在 [-50, 100],当前 {loudness_rate}")
-    if not (-12 <= pitch_rate <= 12):
-        raise ValidationError(f"{display_name} pitch_rate 须在 [-12, 12],当前 {pitch_rate}")
-
-    has_prosody_override = speech_rate_set or loudness_raw is not None or pitch_raw is not None
-    dubbing_cfg = _resolve_dubbing_config(params)
+    speech_rate, loudness_rate, pitch_rate = _resolve_prosody_rates(request, display_name=display_name)
+    has_prosody_override = speech_rate != 0 or loudness_rate != 0 or pitch_rate != 0
+    dubbing_cfg = resolve_seed_audio_dubbing_config(params)
 
     for inc in includes:
         if inc not in SEED_AUDIO_INCLUDE_OPTIONS:
@@ -309,8 +477,11 @@ def validate_seed_audio_request(
                 f"{display_name} 不支持的 include 项 {inc!r},可选: {list(SEED_AUDIO_INCLUDE_OPTIONS)}"
             )
 
-    if mode != "dubbing" and dubbing_cfg:
+    if mode != "dubbing" and has_meaningful_dubbing_config(dubbing_cfg):
         raise ValidationError(f"{display_name} 仅视频翻配任务(dubbing)支持 dubbing_config / target_language")
+
+    sep_audio: MediaRef | None = None
+    parsed_gloss: list[dict[str, str]] = []
 
     if mode == "text_to_audio":
         if not prompt:
@@ -324,9 +495,8 @@ def validate_seed_audio_request(
         for inc in includes:
             if inc not in _GENERATION_INCLUDES:
                 raise ValidationError(f"{display_name} 文生音频不支持 include={inc!r}")
-        return mode
 
-    if mode == "reference":
+    elif mode == "reference":
         if not prompt:
             raise ValidationError(f"{display_name} 多模态参考生音频任务必须提供提示词(prompt)")
         if len(prompt) > _MAX_PROMPT_CHARS:
@@ -356,9 +526,8 @@ def validate_seed_audio_request(
                 raise ValidationError(f"{display_name} 当前多模态参考组合不支持 include={inc!r}")
         if "video_url" in includes and speech_rate != 0:
             raise ValidationError(f"{display_name} 输出成品视频(include 包含 video_url)时不支持调整语速 speech_rate")
-        return mode
 
-    if mode == "separate":
+    elif mode == "separate":
         if not prompt:
             raise ValidationError(f"{display_name} 音频分轨任务必须提供拆分要求提示词(prompt)")
         if len(prompt) > _MAX_PROMPT_CHARS:
@@ -368,7 +537,7 @@ def validate_seed_audio_request(
             raise ValidationError(f"{display_name} 音频分轨任务必须提供 1 段待分轨音频(source_audio / audio_refs)")
         if images or videos or speakers:
             raise ValidationError(f"{display_name} 音频分轨任务不支持传入图片、视频或音色 ID")
-        if len(request.audio_refs) > 1:
+        if len(audios) > 1:
             raise ValidationError(f"{display_name} 音频分轨任务仅支持传入 1 段待分轨音频")
         if sep_audio.data is not None and len(sep_audio.data) > _MAX_SEPARATE_AUDIO_BYTES:
             raise ValidationError(f"{display_name} 待分轨音频不能超过 90 MB")
@@ -376,57 +545,74 @@ def validate_seed_audio_request(
             raise ValidationError(f"{display_name} 音频分轨任务不支持调整 speech_rate / loudness_rate / pitch_rate")
         if includes:
             raise ValidationError(f"{display_name} 音频分轨任务不支持 include 附加产物")
-        return mode
 
-    # dubbing
-    if prompt:
-        raise ValidationError(f"{display_name} 视频翻配任务不支持输入提示词(prompt 须留空)")
-    if images or audios or speakers:
-        raise ValidationError(f"{display_name} 视频翻配任务仅支持传入 1 段视频,不能传入图片、音频或音色 ID")
-    if len(videos) != 1:
-        raise ValidationError(f"{display_name} 视频翻配任务必须提供恰好 1 段待翻配视频(video_refs)")
-    if has_prosody_override:
-        raise ValidationError(f"{display_name} 视频翻配任务不支持调整 speech_rate / loudness_rate / pitch_rate")
-    target_lang = dubbing_cfg["target_language"] if "target_language" in dubbing_cfg else None
-    if not isinstance(target_lang, str) or not target_lang.strip():
-        raise ValidationError(f"{display_name} 视频翻配任务必须指定 target_language(支持 30 种目标语言)")
-    if target_lang.strip() not in SEED_AUDIO_DUBBING_LANGUAGES:
-        raise ValidationError(
-            f"{display_name} 不支持的翻配目标语言 {target_lang!r},可选: {', '.join(SEED_AUDIO_DUBBING_LANGUAGES)}"
-        )
-    if "dialogue_enhancement" in dubbing_cfg and dubbing_cfg["dialogue_enhancement"] is not None:
-        enh = dubbing_cfg["dialogue_enhancement"]
-        if not isinstance(enh, str) or enh.strip() not in SEED_AUDIO_DIALOGUE_ENHANCEMENT:
+    else:  # dubbing
+        if prompt:
+            raise ValidationError(f"{display_name} 视频翻配任务不支持输入提示词(prompt 须留空)")
+        if images or audios or speakers:
+            raise ValidationError(f"{display_name} 视频翻配任务仅支持传入 1 段视频,不能传入图片、音频或音色 ID")
+        if len(videos) != 1:
+            raise ValidationError(f"{display_name} 视频翻配任务必须提供恰好 1 段待翻配视频(video_refs)")
+        if has_prosody_override:
+            raise ValidationError(f"{display_name} 视频翻配任务不支持调整 speech_rate / loudness_rate / pitch_rate")
+        target_lang = dubbing_cfg["target_language"] if "target_language" in dubbing_cfg else None
+        if not isinstance(target_lang, str) or not target_lang.strip():
+            raise ValidationError(f"{display_name} 视频翻配任务必须指定 target_language(支持 30 种目标语言)")
+        if target_lang.strip() not in SEED_AUDIO_DUBBING_LANGUAGES:
             raise ValidationError(
-                f"{display_name} 不支持的 dialogue_enhancement={enh!r},可选: {list(SEED_AUDIO_DIALOGUE_ENHANCEMENT)}"
+                f"{display_name} 不支持的翻配目标语言 {target_lang!r},可选: {', '.join(SEED_AUDIO_DUBBING_LANGUAGES)}"
             )
-    has_sub = "custom_subtitle" in dubbing_cfg and dubbing_cfg["custom_subtitle"] is not None
-    has_gloss = "glossaries" in dubbing_cfg and bool(dubbing_cfg["glossaries"])
-    if has_sub and has_gloss:
-        raise ValidationError(f"{display_name} custom_subtitle 与 glossaries 互斥,不能同时传入")
-    if has_sub:
-        sub_obj = _as_dict(dubbing_cfg["custom_subtitle"])
-        if sub_obj is None:
-            raise ValidationError(f"{display_name} custom_subtitle 必须为对象 {{format: 'srt', url: '...'}}")
-        sub_fmt = sub_obj["format"] if "format" in sub_obj else "srt"
-        sub_url = sub_obj["url"] if "url" in sub_obj else ""
-        if sub_fmt != "srt":
-            raise ValidationError(f"{display_name} custom_subtitle.format 仅支持 'srt'")
-        if not isinstance(sub_url, str) or not sub_url.strip().startswith(("http://", "https://", "tos://")):
-            raise ValidationError(f"{display_name} custom_subtitle.url 必须为 HTTP(S) URL 或 TOS URI")
-    if has_gloss:
-        gloss = dubbing_cfg["glossaries"]
-        if not isinstance(gloss, list) or len(gloss) > _MAX_GLOSSARIES:
-            raise ValidationError(f"{display_name} glossaries 最多传入 {_MAX_GLOSSARIES} 个词对")
-        for idx, pair in enumerate(gloss):
-            pair_dict = _as_dict(pair)
-            src = pair_dict["source"] if pair_dict is not None and "source" in pair_dict else None
-            if not isinstance(src, str) or not src.strip():
-                raise ValidationError(f"{display_name} glossaries[{idx}] 缺少非空 source 字段")
-    for inc in includes:
-        if inc not in _DUBBING_INCLUDES:
-            raise ValidationError(f"{display_name} 视频翻配不支持 include={inc!r}")
-    return mode
+        if "dialogue_enhancement" in dubbing_cfg and dubbing_cfg["dialogue_enhancement"] is not None:
+            enh = dubbing_cfg["dialogue_enhancement"]
+            if not isinstance(enh, str) or enh.strip().lower() not in SEED_AUDIO_DIALOGUE_ENHANCEMENT:
+                opts = list(SEED_AUDIO_DIALOGUE_ENHANCEMENT)
+                raise ValidationError(f"{display_name} 不支持的 dialogue_enhancement={enh!r},可选: {opts}")
+        if "glossaries" in dubbing_cfg and dubbing_cfg["glossaries"] is not None:
+            parsed_gloss = _parse_glossaries(dubbing_cfg["glossaries"], display_name=display_name)
+        has_sub = "custom_subtitle" in dubbing_cfg and dubbing_cfg["custom_subtitle"] is not None
+        has_gloss = len(parsed_gloss) > 0
+        if has_sub and has_gloss:
+            raise ValidationError(f"{display_name} custom_subtitle 与 glossaries 互斥,不能同时传入")
+        if has_sub:
+            sub_obj = _as_dict(dubbing_cfg["custom_subtitle"])
+            if sub_obj is None:
+                raise ValidationError(f"{display_name} custom_subtitle 必须为对象 {{format: 'srt', url: '...'}}")
+            sub_fmt = sub_obj["format"] if "format" in sub_obj else "srt"
+            sub_url = sub_obj["url"] if "url" in sub_obj else ""
+            if sub_fmt != "srt":
+                raise ValidationError(f"{display_name} custom_subtitle.format 仅支持 'srt'")
+            if not isinstance(sub_url, str) or not sub_url.strip().startswith(("http://", "https://", "tos://")):
+                raise ValidationError(f"{display_name} custom_subtitle.url 必须为 HTTP(S) URL 或 TOS URI")
+        for inc in includes:
+            if inc not in _DUBBING_INCLUDES:
+                raise ValidationError(f"{display_name} 视频翻配不支持 include={inc!r}")
+
+    return _ValidatedSeedAudio(
+        mode=mode,
+        prompt=prompt,
+        output_format=output_format,
+        sample_rate=sample_rate,
+        includes=includes,
+        speech_rate=speech_rate,
+        loudness_rate=loudness_rate,
+        pitch_rate=pitch_rate,
+        images=images,
+        videos=videos,
+        audios=audios,
+        speakers=speakers,
+        sep_audio=sep_audio,
+        dubbing_cfg=dubbing_cfg,
+        glossaries=parsed_gloss,
+    )
+
+
+def validate_seed_audio_request(
+    request: GenerationRequest,
+    *,
+    display_name: str = "Doubao-Seed-Audio-1.5",
+) -> SeedAudioTaskMode:
+    """无网络、无副作用校验 Seed-Audio-1.5 的所有跨字段约束,返回解析后的任务模式。"""
+    return _validate_and_parse_seed_audio(request, display_name=display_name).mode
 
 
 def _bytes_to_data_url(data: bytes, mime: str) -> str:
@@ -439,7 +625,12 @@ def _bytes_to_data_url(data: bytes, mime: str) -> str:
     return f"data:{clean_mime};base64,{b64}"
 
 
-async def _resolve_image_url(ref: MediaRef) -> str:
+async def _resolve_image_url(
+    ref: MediaRef,
+    *,
+    channel: str = "ark_audio",
+    log_prefix: str = "[ArkAudio]",
+) -> str:
     if ref.url and ref.url.strip():
         return ref.url.strip()
     assert ref.data is not None
@@ -448,17 +639,22 @@ async def _resolve_image_url(ref: MediaRef) -> str:
         hosted = await materialize(ref.data, mime)
     except MediaPublishError as exc:
         raise ChannelError(
-            f"[ArkAudio] 参考图外链化失败: {exc}",
+            f"{log_prefix} 参考图外链化失败: {exc}",
             kind=FailureKind.PROVIDER_FAULT,
             phase=Phase.BEFORE_SEND,
-            channel="ark_audio",
+            channel=channel,
         ) from exc
     if hosted:
         return hosted
     return _bytes_to_data_url(ref.data, mime)
 
 
-async def _resolve_audio_url(ref: MediaRef) -> str:
+async def _resolve_audio_url(
+    ref: MediaRef,
+    *,
+    channel: str = "ark_audio",
+    log_prefix: str = "[ArkAudio]",
+) -> str:
     if ref.url and ref.url.strip():
         return ref.url.strip()
     assert ref.data is not None
@@ -467,17 +663,22 @@ async def _resolve_audio_url(ref: MediaRef) -> str:
         hosted = await materialize(ref.data, mime)
     except MediaPublishError as exc:
         raise ChannelError(
-            f"[ArkAudio] 音频外链化失败: {exc}",
+            f"{log_prefix} 音频外链化失败: {exc}",
             kind=FailureKind.PROVIDER_FAULT,
             phase=Phase.BEFORE_SEND,
-            channel="ark_audio",
+            channel=channel,
         ) from exc
     if hosted:
         return hosted
     return _bytes_to_data_url(ref.data, mime)
 
 
-async def _resolve_video_url(ref: MediaRef) -> str:
+async def _resolve_video_url(
+    ref: MediaRef,
+    *,
+    channel: str = "ark_audio",
+    log_prefix: str = "[ArkAudio]",
+) -> str:
     """方舟视频输入仅支持 HTTP(S) URL 或 TOS URI,不支持 Base64。"""
     if ref.url and ref.url.strip():
         url = ref.url.strip()
@@ -491,10 +692,10 @@ async def _resolve_video_url(ref: MediaRef) -> str:
         hosted = await materialize(ref.data, mime)
     except MediaPublishError as exc:
         raise ChannelError(
-            f"[ArkAudio] 参考视频外链化失败: {exc}",
+            f"{log_prefix} 参考视频外链化失败: {exc}",
             kind=FailureKind.PROVIDER_FAULT,
             phase=Phase.BEFORE_SEND,
-            channel="ark_audio",
+            channel=channel,
         ) from exc
     if not hosted:
         raise ValidationError(
@@ -507,83 +708,67 @@ async def build_seed_audio_payload(
     request: GenerationRequest,
     *,
     model_id: str = ARK_AUDIO_UPSTREAM_MODEL,
+    display_name: str = "Doubao-Seed-Audio-1.5",
+    channel: str = "ark_audio",
+    log_prefix: str = "[ArkAudio]",
 ) -> tuple[SeedAudioTaskMode, dict[str, object]]:
     """按任务模式拼装方舟 POST /contents/generations 请求体。"""
-    mode = validate_seed_audio_request(request)
-    params = request.params
-    output_format = _resolve_output_format(params)
-    sample_rate = _resolve_sample_rate(params, output_format)
-    includes = _parse_include(params)
-    prompt = (request.prompt or "").strip()
-
+    parsed = _validate_and_parse_seed_audio(request, display_name=display_name)
+    mode = parsed.mode
     content: list[dict[str, object]] = []
-    audio_config: dict[str, object] = {"sample_rate": sample_rate}
+    audio_config: dict[str, object] = {"sample_rate": parsed.sample_rate}
 
     if mode == "text_to_audio":
-        content.append({"type": "text", "text": prompt})
-        speech_rate, _ = _resolve_speech_rate(request)
-        loud_raw = params["loudness_rate"] if "loudness_rate" in params else None
-        pitch_raw = params["pitch_rate"] if "pitch_rate" in params else None
-        loudness = _as_int(loud_raw) if loud_raw is not None else 0
-        pitch = _as_int(pitch_raw) if pitch_raw is not None else 0
-        audio_config["speech_rate"] = speech_rate
-        audio_config["loudness_rate"] = loudness if loudness is not None else 0
-        audio_config["pitch_rate"] = pitch if pitch is not None else 0
+        content.append({"type": "text", "text": parsed.prompt})
+        audio_config["speech_rate"] = parsed.speech_rate
+        audio_config["loudness_rate"] = parsed.loudness_rate
+        audio_config["pitch_rate"] = parsed.pitch_rate
 
     elif mode == "reference":
-        images, videos, audios = _collect_media_refs(request)
-        speakers = _collect_speaker_uris(request)
-        content.append({"type": "text", "text": prompt})
-        for img_ref in images:
-            img_url = await _resolve_image_url(img_ref)
+        content.append({"type": "text", "text": parsed.prompt})
+        for img_ref in parsed.images:
+            img_url = await _resolve_image_url(img_ref, channel=channel, log_prefix=log_prefix)
             content.append({"type": "image_url", "image_url": {"url": img_url}, "role": "reference_image"})
-        for vid_ref in videos:
-            vid_url = await _resolve_video_url(vid_ref)
+        for vid_ref in parsed.videos:
+            vid_url = await _resolve_video_url(vid_ref, channel=channel, log_prefix=log_prefix)
             content.append({"type": "video_url", "video_url": {"url": vid_url}, "role": "reference_video"})
-        for aud_ref in audios:
-            aud_url = await _resolve_audio_url(aud_ref)
+        for aud_ref in parsed.audios:
+            aud_url = await _resolve_audio_url(aud_ref, channel=channel, log_prefix=log_prefix)
             content.append({"type": "audio_url", "audio_url": {"url": aud_url}, "role": "reference_audio"})
-        for spk_uri in speakers:
+        for spk_uri in parsed.speakers:
             content.append({"type": "audio_url", "audio_url": {"url": spk_uri}, "role": "reference_audio"})
 
-        speech_rate, _ = _resolve_speech_rate(request)
-        loud_raw = params["loudness_rate"] if "loudness_rate" in params else None
-        pitch_raw = params["pitch_rate"] if "pitch_rate" in params else None
-        loudness = _as_int(loud_raw) if loud_raw is not None else 0
-        pitch = _as_int(pitch_raw) if pitch_raw is not None else 0
-        if "video_url" not in includes:
-            audio_config["speech_rate"] = speech_rate
-        audio_config["loudness_rate"] = loudness if loudness is not None else 0
-        audio_config["pitch_rate"] = pitch if pitch is not None else 0
+        if "video_url" not in parsed.includes:
+            audio_config["speech_rate"] = parsed.speech_rate
+        audio_config["loudness_rate"] = parsed.loudness_rate
+        audio_config["pitch_rate"] = parsed.pitch_rate
 
     elif mode == "separate":
-        sep_audio = _collect_separate_audio(request)
-        assert sep_audio is not None
-        aud_url = await _resolve_audio_url(sep_audio)
-        content.append({"type": "text", "text": prompt})
+        assert parsed.sep_audio is not None
+        aud_url = await _resolve_audio_url(parsed.sep_audio, channel=channel, log_prefix=log_prefix)
+        content.append({"type": "text", "text": parsed.prompt})
         content.append({"type": "audio_url", "audio_url": {"url": aud_url}, "role": "separate_audio"})
 
     else:  # dubbing
-        _imgs, videos, _auds = _collect_media_refs(request)
-        vid_url = await _resolve_video_url(videos[0])
+        vid_url = await _resolve_video_url(parsed.videos[0], channel=channel, log_prefix=log_prefix)
         content.append({"type": "video_url", "video_url": {"url": vid_url}, "role": "dubbing_video"})
 
     body: dict[str, object] = {
         "model": model_id,
         "content": content,
-        "output_format": output_format,
+        "output_format": parsed.output_format,
         "audio_config": audio_config,
         "watermark": bool(request.watermark),
     }
-    if includes:
-        body["include"] = includes
+    if parsed.includes:
+        body["include"] = parsed.includes
     if mode == "dubbing":
-        dub_cfg = _resolve_dubbing_config(params)
+        dub_cfg = parsed.dubbing_cfg
         wire_dub: dict[str, object] = {
             "target_language": str(dub_cfg["target_language"]).strip(),
         }
         if "dialogue_enhancement" in dub_cfg and isinstance(dub_cfg["dialogue_enhancement"], str):
-            wire_dub["dialogue_enhancement"] = dub_cfg["dialogue_enhancement"].strip()
+            wire_dub["dialogue_enhancement"] = dub_cfg["dialogue_enhancement"].strip().lower()
         if "custom_subtitle" in dub_cfg and dub_cfg["custom_subtitle"] is not None:
             sub_obj = _as_dict(dub_cfg["custom_subtitle"])
             if sub_obj is not None:
@@ -591,18 +776,8 @@ async def build_seed_audio_payload(
                     "format": "srt",
                     "url": str(sub_obj["url"]).strip(),
                 }
-        elif "glossaries" in dub_cfg and isinstance(dub_cfg["glossaries"], list) and dub_cfg["glossaries"]:
-            clean_gloss: list[dict[str, str]] = []
-            for item in dub_cfg["glossaries"]:
-                pair = _as_dict(item)
-                if pair is None or "source" not in pair or not isinstance(pair["source"], str):
-                    continue
-                entry: dict[str, str] = {"source": pair["source"].strip()}
-                if "target" in pair and isinstance(pair["target"], str) and pair["target"].strip():
-                    entry["target"] = pair["target"].strip()
-                clean_gloss.append(entry)
-            if clean_gloss:
-                wire_dub["glossaries"] = clean_gloss
+        elif parsed.glossaries:
+            wire_dub["glossaries"] = parsed.glossaries
         body["dubbing_config"] = wire_dub
 
     return (mode, body)
@@ -615,7 +790,12 @@ async def seed_audio_mapper(
     model: str = ARK_AUDIO_UPSTREAM_MODEL,
 ) -> NodeOutput:
     """执行 Seed-Audio-1.5 请求并把多轨音频、成品视频、双语字幕装配进 NodeOutput。"""
-    mode, body = await build_seed_audio_payload(request, model_id=model)
+    mode, body = await build_seed_audio_payload(
+        request,
+        model_id=model,
+        channel=api.channel_name,
+        log_prefix=api.log_prefix,
+    )
     result = await api.generate(body)
 
     outputs: dict[str, object] = {"main": result.audio}
@@ -688,10 +868,14 @@ def seed_audio_mapper_for(
 
 __all__ = [
     "SEED_AUDIO_OUTPUT_FORMATS",
+    "SEED_AUDIO_OUTPUT_FORMAT_TITLES",
     "SEED_AUDIO_SAMPLE_RATES",
     "SEED_AUDIO_DUBBING_LANGUAGES",
+    "SEED_AUDIO_DUBBING_LANGUAGE_TITLES",
     "SEED_AUDIO_DIALOGUE_ENHANCEMENT",
+    "SEED_AUDIO_DIALOGUE_ENHANCEMENT_TITLES",
     "SEED_AUDIO_INCLUDE_OPTIONS",
+    "SEED_AUDIO_INCLUDE_TITLES",
     "validate_seed_audio_request",
     "build_seed_audio_payload",
     "seed_audio_mapper",

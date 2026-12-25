@@ -496,3 +496,641 @@ def test_http_error_classification_on_ark_audio() -> None:
     with pytest.raises(ChannelError) as exc_info2:
         _raise_http_error(resp_safety)
     assert exc_info2.value.kind is FailureKind.INVALID_REQUEST
+
+
+def test_normalize_strips_video_image_mentions_and_parses_flat_dubbing_fields() -> None:
+    model = DoubaoSeedAudio15Def()
+
+    # 调用方 @ 视频引用产生的 [@参考视频1] 在 dubbing 模式下应被剥离为空 prompt
+    dub_mention = GenerationRequest(
+        task_type=TaskType.SPEECH,
+        prompt="[@参考视频1]",
+        video_refs=[video_ref(url="https://example.com/in.mp4")],
+        params={
+            "task_mode": "dubbing",
+            "target_language": "en",
+            "custom_subtitle_url": "https://example.com/en.srt",
+            "speech_rate": 0,
+            "loudness_rate": 0,
+            "pitch_rate": 0,
+        },
+    )
+    normed = model.normalize(dub_mention)
+    assert normed.prompt == ""
+    mode, body = asyncio.run(build_seed_audio_payload(normed))
+    assert mode == "dubbing"
+    assert body["dubbing_config"] == {
+        "target_language": "en",
+        "custom_subtitle": {"format": "srt", "url": "https://example.com/en.srt"},
+    }
+
+    # 多行文本 glossaries 语法与逗号分隔多 voice_id
+    dub_gloss = GenerationRequest(
+        task_type=TaskType.SPEECH,
+        prompt="",
+        video_refs=[video_ref(url="https://example.com/in.mp4")],
+        params={
+            "task_mode": "dubbing",
+            "target_language": "ja",
+            "glossaries": "火山方舟=ModelArk\n豆包\n火山引擎 -> Volcengine",
+        },
+    )
+    _, body_g = asyncio.run(build_seed_audio_payload(dub_gloss))
+    assert body_g["dubbing_config"] == {
+        "target_language": "ja",
+        "glossaries": [
+            {"source": "火山方舟", "target": "ModelArk"},
+            {"source": "豆包"},
+            {"source": "火山引擎", "target": "Volcengine"},
+        ],
+    }
+
+    multi_voice = GenerationRequest(
+        task_type=TaskType.SPEECH,
+        prompt="角色A和角色B对话",
+        voice_id="zh_female_vv_uranus_bigtts, file-v-12345",
+        params={"dialogue_enhancement": "off"},
+    )
+    mode_v, body_v = asyncio.run(build_seed_audio_payload(multi_voice))
+    assert mode_v == "reference"
+    v_content = body_v["content"]
+    assert isinstance(v_content, list)
+    assert v_content[1] == {
+        "type": "audio_url",
+        "audio_url": {"url": "speaker://zh_female_vv_uranus_bigtts"},
+        "role": "reference_audio",
+    }
+    assert v_content[2] == {
+        "type": "audio_url",
+        "audio_url": {"url": "file://file-v-12345"},
+        "role": "reference_audio",
+    }
+
+    # 分轨带默认 0 语速与空字符串翻配字段不误报
+    sep_zero = GenerationRequest(
+        task_type=TaskType.SPEECH,
+        prompt="分成两轨",
+        audio_refs=[audio_ref(url="https://example.com/song.wav")],
+        params={
+            "task_mode": "separate",
+            "speech_rate": 0,
+            "target_language": "",
+            "dialogue_enhancement": "off",
+            "custom_subtitle_url": "",
+            "glossaries": "",
+        },
+    )
+    mode_s, body_s = asyncio.run(build_seed_audio_payload(sep_zero))
+    assert mode_s == "separate"
+    s_content = body_s["content"]
+    assert isinstance(s_content, list)
+    assert s_content[1]["role"] == "separate_audio"
+
+
+def test_settle_model_cost_from_stored_params_for_seed_audio_modes() -> None:
+    from RH_ComfyUI.models import discover_builtin_models
+    from RH_ComfyUI.utils.backends import init_backends
+    from RH_ComfyUI.core.billing.settle import settle_model_cost
+    from RH_ComfyUI.core.routing.registry import model_registry
+
+    init_backends()
+    discover_builtin_models()
+    try:
+        assert (
+            settle_model_cost(
+                ARK_AUDIO_MODEL_NAME,
+                {"duration_ms": 60_000},
+                params={"params": {"task_mode": "separate"}},
+            )
+            == 35
+        )
+        assert (
+            settle_model_cost(
+                ARK_AUDIO_MODEL_NAME,
+                {"duration_ms": 60_000},
+                params={"params": {"task_mode": "dubbing", "target_language": "en"}},
+            )
+            == 400
+        )
+        assert (
+            settle_model_cost(
+                ARK_AUDIO_MODEL_NAME,
+                {"duration_ms": 60_000},
+                params={
+                    "prompt": "给视频配音",
+                    "video_refs": [{"url": "https://example.com/v.mp4", "role": "reference"}],
+                    "params": {"task_mode": "reference"},
+                },
+            )
+            == 600
+        )
+        assert (
+            settle_model_cost(
+                ARK_AUDIO_MODEL_NAME,
+                {"duration_ms": 60_000},
+                params={
+                    "prompt": "按画面配音",
+                    "ordered_content": [{"type": "video", "media": {"url": "https://example.com/v.mp4"}}],
+                    "params": {"task_mode": "reference"},
+                },
+            )
+            == 600
+        )
+    finally:
+        model_registry.clear()
+
+
+def test_separate_rejects_multiple_ordered_audios_and_long_glossary_term() -> None:
+    from RH_ComfyUI.utils.core.types import ContentItem, ContentItemType
+
+    req_multi_sep = GenerationRequest(
+        task_type=TaskType.SPEECH,
+        prompt="分离人声",
+        ordered_content=[
+            ContentItem(type=ContentItemType.AUDIO, media=audio_ref(url="https://example.com/a1.wav")),
+            ContentItem(type=ContentItemType.AUDIO, media=audio_ref(url="https://example.com/a2.wav")),
+        ],
+        params={"task_mode": "separate"},
+    )
+    with pytest.raises(ValidationError, match="1 段待分轨音频"):
+        validate_seed_audio_request(req_multi_sep)
+
+    req_long_gloss = GenerationRequest(
+        task_type=TaskType.SPEECH,
+        prompt="",
+        video_refs=[video_ref(url="https://example.com/v.mp4")],
+        params={"task_mode": "dubbing", "target_language": "en", "glossaries": "a" * 51},
+    )
+    with pytest.raises(ValidationError, match="50"):
+        validate_seed_audio_request(req_long_gloss)
+
+
+def test_media_publish_error_uses_caller_channel_and_register_voice_checks_root_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+
+    from RH_ComfyUI.core.media_host import MediaPublishError
+    from RH_ComfyUI.utils.backends.ark_audio.config import ArkAudioCredentials
+
+    async def _fail_materialize(_data: bytes, _mime: str) -> str:
+        raise MediaPublishError("upload failed")
+
+    monkeypatch.setattr("RH_ComfyUI.utils.mappers.seed_audio.materialize", _fail_materialize)
+    req = GenerationRequest(
+        task_type=TaskType.SPEECH,
+        prompt="给视频配音",
+        video_refs=[video_ref(data=b"mp4-bytes")],
+        params={"task_mode": "reference"},
+    )
+    with pytest.raises(ChannelError) as exc_pub:
+        asyncio.run(build_seed_audio_payload(req, channel="custom_audio_channel", log_prefix="[CustomAudio]"))
+    assert exc_pub.value.channel == "custom_audio_channel"
+
+    class _ErrClient:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            pass
+
+        async def __aenter__(self) -> _ErrClient:
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+        async def post(self, *args: object, **kwargs: object) -> httpx.Response:
+            return httpx.Response(200, json={"error": {"code": "InvalidAudio", "message": "音频时长过短"}})
+
+    monkeypatch.setattr("RH_ComfyUI.utils.backends.ark_audio.api.RetryingAsyncClient", _ErrClient)
+    monkeypatch.setattr(
+        "RH_ComfyUI.utils.backends.ark_audio.api.ark_audio_credentials",
+        lambda: ArkAudioCredentials(enabled=True, api_key="k", base_url="https://ark.example/api/v3"),
+    )
+    api = ArkAudioAPI()
+    with pytest.raises(ChannelError) as exc_reg:
+        asyncio.run(api.register_voice(b"RIFF_SHORT"))
+    assert exc_reg.value.code == "InvalidAudio"
+    assert "音频时长过短" in (exc_reg.value.user_message or "")
+
+
+def test_glossary_preserves_colon_and_leading_bracket_hotwords() -> None:
+    req = GenerationRequest(
+        task_type=TaskType.SPEECH,
+        prompt="",
+        video_refs=[video_ref(url="https://example.com/in.mp4")],
+        params={
+            "task_mode": "dubbing",
+            "target_language": "en",
+            "glossaries": '[注] 术语\n"引号"=译法\n{var}=变量\nRe:Zero\n10:30\n火山方舟 => ModelArk',
+        },
+    )
+    _, body = asyncio.run(build_seed_audio_payload(req))
+    assert body["dubbing_config"] == {
+        "target_language": "en",
+        "glossaries": [
+            {"source": "[注] 术语"},
+            {"source": '"引号"', "target": "译法"},
+            {"source": "{var}", "target": "变量"},
+            {"source": "Re:Zero"},
+            {"source": "10:30"},
+            {"source": "火山方舟", "target": "ModelArk"},
+        ],
+    }
+
+    # 分隔符右侧为空应显式报错,不静默降级为热词
+    req_empty_tgt = GenerationRequest(
+        task_type=TaskType.SPEECH,
+        prompt="",
+        video_refs=[video_ref(url="https://example.com/in.mp4")],
+        params={"task_mode": "dubbing", "target_language": "en", "glossaries": "火山方舟="},
+    )
+    with pytest.raises(ValidationError, match="缺少目标词"):
+        validate_seed_audio_request(req_empty_tgt)
+
+    # 畸形 JSON 数组仍报错
+    req_bad_json = GenerationRequest(
+        task_type=TaskType.SPEECH,
+        prompt="",
+        video_refs=[video_ref(url="https://example.com/in.mp4")],
+        params={"task_mode": "dubbing", "target_language": "en", "glossaries": '[{"source":'},
+    )
+    with pytest.raises(ValidationError, match="JSON"):
+        validate_seed_audio_request(req_bad_json)
+
+
+def test_voice_uri_not_corrupted_and_empty_dubbing_defaults_consistent() -> None:
+    # data: URI 与带逗号的 HTTP URL 不应被 _split_voice_tokens 拆坏
+    req_data = GenerationRequest(
+        task_type=TaskType.SPEECH,
+        prompt="按参考音色朗读",
+        voice_id="data:audio/wav;base64,UklGRkQ=",
+        params={"speaker_ids": ["https://cdn.example/v.wav?a=1,2;b=3"]},
+    )
+    mode, body = asyncio.run(build_seed_audio_payload(req_data))
+    assert mode == "reference"
+    content = body["content"]
+    assert isinstance(content, list)
+    audio_urls = [
+        c["audio_url"]["url"] for c in content if isinstance(c, dict) and "type" in c and c["type"] == "audio_url"
+    ]
+    assert audio_urls == [
+        "data:audio/wav;base64,UklGRkQ=",
+        "https://cdn.example/v.wav?a=1,2;b=3",
+    ]
+
+    # glossaries="[]" 与 dubbing_config={"dialogue_enhancement": "off"} 在校验与计费侧均不触发翻配误判
+    req_auto = GenerationRequest(
+        task_type=TaskType.SPEECH,
+        prompt="海浪声",
+        params={"glossaries": "[]", "dubbing_config": {"dialogue_enhancement": "off"}},
+    )
+    assert resolve_seed_audio_task_mode(req_auto) == "text_to_audio"
+    assert validate_seed_audio_request(req_auto) == "text_to_audio"
+
+    req_sep = GenerationRequest(
+        task_type=TaskType.SPEECH,
+        prompt="分离人声",
+        audio_refs=[audio_ref(url="https://example.com/mix.wav")],
+        params={"task_mode": "separate", "glossaries": "[]", "dubbing_config": {"dialogue_enhancement": "off"}},
+    )
+    assert validate_seed_audio_request(req_sep) == "separate"
+
+
+def test_mention_normalize_sentence_grammar_and_estimate_consistency() -> None:
+    from RH_ComfyUI.models import discover_builtin_models
+    from RH_ComfyUI.rh_models.api import estimate_model_points
+    from RH_ComfyUI.utils.backends import init_backends
+    from RH_ComfyUI.core.routing.registry import model_registry
+
+    model = DoubaoSeedAudio15Def()
+    # 句中提及转自然指代,首尾附着剥离,纯提及清空
+    r_mid = model.normalize(
+        GenerationRequest(
+            task_type=TaskType.SPEECH,
+            prompt="给 [@参考视频1] 配上海浪声",
+            video_refs=[video_ref(url="https://example.com/v.mp4")],
+        )
+    )
+    assert r_mid.prompt == "给 该视频 配上海浪声"
+
+    r_lead = model.normalize(
+        GenerationRequest(
+            task_type=TaskType.SPEECH,
+            prompt="[@参考视频1] 按画面配音",
+            video_refs=[video_ref(url="https://example.com/v.mp4")],
+        )
+    )
+    assert r_lead.prompt == "按画面配音"
+
+    # estimate 与 dispatch 对纯 "[@参考视频1]" + auto 模式判定一致(均为 dubbing 400/min)
+    init_backends()
+    discover_builtin_models()
+    try:
+        est = asyncio.run(
+            estimate_model_points(
+                ARK_AUDIO_MODEL_NAME,
+                prompt="[@参考视频1]",
+                num_video_refs=1,
+                input_video_duration=60.0,
+                task_mode="auto",
+            )
+        )
+        assert est["point_cost"] == 400
+    finally:
+        model_registry.clear()
+
+
+def test_settle_payload_preserves_seedance_video_refs_and_handles_raw_seed_audio_refs() -> None:
+    from RH_ComfyUI.models import discover_builtin_models
+    from RH_ComfyUI.utils.backends import init_backends
+    from RH_ComfyUI.core.billing.settle import settle_model_cost, request_from_settle_payload
+    from RH_ComfyUI.core.routing.registry import model_registry
+    from RH_ComfyUI.utils.mappers.seedance_billing import resolve_input_video_duration
+
+    init_backends()
+    discover_builtin_models()
+    try:
+        # 1. Seedance: data_base64 无 url 不崩溃且在 duration=-1 时按有输入视频费率(720p: 42 元/M vs 无输入 70 元/M)
+        pts_b64 = settle_model_cost(
+            "seedance2.5",
+            {"total_tokens": 100_000},
+            params={"resolution": "720p", "duration": -1, "video_refs": [{"data_base64": "AAAA"}]},
+        )
+        assert pts_b64 == 420
+
+        # 2. Seedance: 纯 URL 字符串列表不被丢弃,仍按有输入视频费率结算
+        pts_str = settle_model_cost(
+            "seedance2.5",
+            {"total_tokens": 100_000},
+            params={"resolution": "720p", "duration": -1, "video_refs": ["https://example.com/v.mp4"]},
+        )
+        assert pts_str == 420
+
+        # 3. Seedance: dict["duration"] 保留,不退回默认 5s
+        req_dur = request_from_settle_payload(
+            {"resolution": "720p", "video_refs": [{"url": "https://example.com/v.mp4", "duration": 12}]},
+            model="seedance2.5",
+        )
+        assert resolve_input_video_duration(req_dur.video_refs) == 12.0
+
+        # 4. Seed-Audio: 原始 dict(无 url 含 role)与纯 URL 字符串以及 video_url ordered_content 均正确计费
+        assert (
+            settle_model_cost(
+                ARK_AUDIO_MODEL_NAME,
+                {"duration_ms": 60_000},
+                params={"video_refs": [{"data_base64": "AAAA", "role": "dubbing_video"}]},
+            )
+            == 400
+        )
+        assert (
+            settle_model_cost(
+                ARK_AUDIO_MODEL_NAME,
+                {"duration_ms": 60_000},
+                params={"prompt": "给视频配音", "video_refs": ["https://example.com/v.mp4"]},
+            )
+            == 600
+        )
+        assert (
+            settle_model_cost(
+                ARK_AUDIO_MODEL_NAME,
+                {"duration_ms": 60_000},
+                params={
+                    "prompt": "按画面配音",
+                    "ordered_content": [{"type": "video_url", "media": {"url": "https://example.com/v.mp4"}}],
+                },
+            )
+            == 600
+        )
+        # 5. audio_refs 非空时,ordered_content 中的视频仍按模态提取(不漏计 600/min),且支持 ContentItemType 枚举
+        from RH_ComfyUI.utils.core.types import ContentItemType
+
+        assert (
+            settle_model_cost(
+                ARK_AUDIO_MODEL_NAME,
+                {"duration_ms": 60_000},
+                params={
+                    "prompt": "按画面与参考音色配音",
+                    "audio_refs": [{"url": "https://example.com/a.wav"}],
+                    "ordered_content": [{"type": ContentItemType.VIDEO, "media": {"url": "https://example.com/v.mp4"}}],
+                },
+            )
+            == 600
+        )
+        # 6. audio_payload 提交的分轨请求按 35/min 结算;Ark wire content[] 视频项按 600/min 结算
+        assert (
+            settle_model_cost(
+                ARK_AUDIO_MODEL_NAME,
+                {"duration_ms": 60_000},
+                params={"prompt": "分轨", "audio_payload": b"RIFF"},
+            )
+            == 35
+        )
+        assert (
+            settle_model_cost(
+                ARK_AUDIO_MODEL_NAME,
+                {"duration_ms": 60_000},
+                params={
+                    "prompt": "按画面配音",
+                    "content": [
+                        {
+                            "type": "video_url",
+                            "video_url": {"url": "https://example.com/v.mp4"},
+                            "role": "reference_video",
+                        }
+                    ],
+                },
+            )
+            == 600
+        )
+    finally:
+        model_registry.clear()
+
+
+def test_settle_real_wire_body_and_content_item_roles_preserve_mediaref_contract() -> None:
+    from RH_ComfyUI.models import discover_builtin_models
+    from RH_ComfyUI.utils.backends import init_backends
+    from RH_ComfyUI.utils.core.types import MediaRef, ContentItem, ContentItemType
+    from RH_ComfyUI.core.billing.settle import settle_model_cost, request_from_settle_payload
+    from RH_ComfyUI.core.routing.registry import model_registry
+
+    init_backends()
+    discover_builtin_models()
+    try:
+        # 真实 Ark wire 体无顶层 prompt / task_mode,靠 content[].text 与 reference_video 命中 600/min
+        _, wire_tv2a = asyncio.run(
+            build_seed_audio_payload(
+                GenerationRequest(
+                    task_type=TaskType.SPEECH,
+                    prompt="按画面配音",
+                    video_refs=[video_ref(url="https://example.com/v.mp4")],
+                )
+            )
+        )
+        assert "prompt" not in wire_tv2a
+        assert settle_model_cost(ARK_AUDIO_MODEL_NAME, {"duration_ms": 60_000}, params=wire_tv2a) == 600
+
+        # 仅含 reference_video role(即使无文本项)也判定为 reference 600/min,不误降为 dubbing 400/min
+        assert (
+            settle_model_cost(
+                ARK_AUDIO_MODEL_NAME,
+                {"duration_ms": 60_000},
+                params={
+                    "content": [
+                        {
+                            "type": "video_url",
+                            "video_url": {"url": "https://example.com/v.mp4"},
+                            "role": "reference_video",
+                        }
+                    ]
+                },
+            )
+            == 600
+        )
+
+        # 真实分轨与翻配 wire 体均准确命中单价
+        _, wire_sep = asyncio.run(
+            build_seed_audio_payload(
+                GenerationRequest(
+                    task_type=TaskType.SPEECH,
+                    prompt="分离人声",
+                    source_audio=b"RIFF\x00\x00\x00\x00WAVE",
+                    params={"task_mode": "separate"},
+                )
+            )
+        )
+        assert settle_model_cost(ARK_AUDIO_MODEL_NAME, {"duration_ms": 60_000}, params=wire_sep) == 35
+
+        _, wire_dub = asyncio.run(
+            build_seed_audio_payload(
+                GenerationRequest(
+                    task_type=TaskType.SPEECH,
+                    prompt="",
+                    video_refs=[video_ref(url="https://example.com/v.mp4")],
+                    params={"task_mode": "dubbing", "target_language": "en"},
+                )
+            )
+        )
+        assert settle_model_cost(ARK_AUDIO_MODEL_NAME, {"duration_ms": 60_000}, params=wire_dub) == 400
+
+        # ContentItem 实例必须被正确提取且保留 ContentItem.role,同时输出强类型 MediaRef
+        req_ci_dub = request_from_settle_payload(
+            {
+                "ordered_content": [
+                    ContentItem(
+                        type=ContentItemType.VIDEO,
+                        media=video_ref(url="https://example.com/v.mp4"),
+                        role="dubbing_video",
+                    )
+                ]
+            },
+            model=ARK_AUDIO_MODEL_NAME,
+        )
+        assert len(req_ci_dub.video_refs) == 1
+        assert isinstance(req_ci_dub.video_refs[0], MediaRef)
+        assert req_ci_dub.video_refs[0].role == "dubbing_video"
+        assert settle_model_cost(ARK_AUDIO_MODEL_NAME, {"duration_ms": 60_000}, request=req_ci_dub) == 400
+
+        assert (
+            settle_model_cost(
+                ARK_AUDIO_MODEL_NAME,
+                {"duration_ms": 60_000},
+                params={
+                    "ordered_content": [
+                        ContentItem(
+                            type=ContentItemType.AUDIO,
+                            media=audio_ref(url="https://example.com/s.wav"),
+                            role="separate_audio",
+                        )
+                    ]
+                },
+            )
+            == 35
+        )
+        assert (
+            settle_model_cost(
+                ARK_AUDIO_MODEL_NAME,
+                {"duration_ms": 60_000},
+                params={
+                    "ordered_content": [
+                        ContentItem(type=ContentItemType.TEXT, text="给画面配乐"),
+                        ContentItem(
+                            type=ContentItemType.VIDEO,
+                            media=video_ref(url="https://example.com/v.mp4"),
+                            role="reference_video",
+                        ),
+                    ]
+                },
+            )
+            == 600
+        )
+
+        # dict video_refs 还原为强类型 MediaRef 并保留 duration_seconds
+        req_dur = request_from_settle_payload(
+            {"video_refs": [{"url": "https://example.com/v.mp4", "duration": 12}]},
+            model="seedance2.5",
+        )
+        assert len(req_dur.video_refs) == 1
+        assert isinstance(req_dur.video_refs[0], MediaRef)
+        assert req_dur.video_refs[0].duration_seconds == 12.0
+    finally:
+        model_registry.clear()
+
+
+def test_mention_edges_voice_multi_uri_and_dubbing_consistency() -> None:
+    model = DoubaoSeedAudio15Def()
+
+    # 紧贴实词保留指代避免残句;首尾独立附着(含多提及/首部顿逗)干净剥离
+    cases = [
+        ("配乐参考[@参考视频1]", "配乐参考该视频"),
+        ("[@参考视频1]的配乐", "该视频的配乐"),
+        ("[@参考视频1] [@参考图片1] 按画面配音", "按画面配音"),
+        ("按画面配音 [@参考视频1] [@参考图片1]", "按画面配音"),
+        ("[@参考视频1]，按画面配音", "按画面配音"),
+    ]
+    for raw_prompt, expected in cases:
+        req = model.normalize(GenerationRequest(task_type=TaskType.SPEECH, prompt=raw_prompt))
+        assert req.prompt == expected
+
+    # 单行多 HTTP URL 与混合 speaker:// + data: URI 均准确拆分不损坏
+    req_multi_uri = GenerationRequest(
+        task_type=TaskType.SPEECH,
+        prompt="多人对话",
+        voice_id=(
+            "https://a.example/1.wav?x=1,2, https://b.example/2.wav\nspeaker://spk_a, data:audio/wav;base64,UklGRkQ="
+        ),
+    )
+    _, body_uri = asyncio.run(build_seed_audio_payload(req_multi_uri))
+    content = body_uri["content"]
+    assert isinstance(content, list)
+    urls = [c["audio_url"]["url"] for c in content if isinstance(c, dict) and "type" in c and c["type"] == "audio_url"]
+    assert urls == [
+        "https://a.example/1.wav?x=1,2",
+        "https://b.example/2.wav",
+        "speaker://spk_a",
+        "data:audio/wav;base64,UklGRkQ=",
+    ]
+
+    # glossaries="[ ]" 视为空;顶层 dialogue_enhancement="high" 与嵌套口径一致;大小写归一化
+    req_spaced_empty = GenerationRequest(
+        task_type=TaskType.SPEECH,
+        prompt="海浪声",
+        params={"glossaries": "[ ]"},
+    )
+    assert resolve_seed_audio_task_mode(req_spaced_empty) == "text_to_audio"
+    assert validate_seed_audio_request(req_spaced_empty) == "text_to_audio"
+
+    req_flat_enh = GenerationRequest(
+        task_type=TaskType.SPEECH,
+        prompt="",
+        video_refs=[video_ref(url="https://example.com/v.mp4")],
+        params={"target_language": "en", "dialogue_enhancement": "HIGH"},
+    )
+    assert resolve_seed_audio_task_mode(req_flat_enh) == "dubbing"
+    _, body_enh = asyncio.run(build_seed_audio_payload(req_flat_enh))
+    assert body_enh["dubbing_config"] == {"target_language": "en", "dialogue_enhancement": "high"}
+
+    req_top_enh_only = GenerationRequest(
+        task_type=TaskType.SPEECH,
+        prompt="海浪声",
+        params={"dialogue_enhancement": "high"},
+    )
+    assert resolve_seed_audio_task_mode(req_top_enh_only) == "dubbing"
