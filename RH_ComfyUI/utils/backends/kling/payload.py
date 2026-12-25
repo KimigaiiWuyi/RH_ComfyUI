@@ -33,7 +33,9 @@ from .catalog import (
     POLL_IMAGE_GENERATIONS,
 )
 from ....core.base.errors import ValidationError
+from ....utils.core.types import MediaKind, ContentItemType, media_ref_cache_key
 from ....utils.core.request import GenerationRequest
+from ....utils.core.media_labels import labeled_prompt_from_ordered_content
 from ....utils.mappers.seedance_billing import (
     resolve_input_video_duration,
     input_video_duration_from_params,
@@ -50,6 +52,9 @@ _VIDEO_RATIO_40_SET = {"16:9", "9:16", "1:1", "21:9"}
 _VIDEO_RATIO_40_OMNI = {*_VIDEO_RATIO_40_SET, "adaptive"}
 _VIDEO_RATIO_45_SET = set(VIDEO_RATIOS_45)
 _PROMPT_MODE_45_SET = {"director", "precision"}
+_FRAME_MODE_45_SET = {"auto", "first_last", "reference"}
+_KEYFRAME_ROLE_45 = {"first", "first_frame", "last", "last_frame"}
+_REFER_ROLE_45 = {"refer", "refer_image", "reference"}
 _IMAGE_RATIO_SET = set(IMAGE_RATIOS)
 _IMAGE_RATIO_AUTO = set(IMAGE_RATIOS_WITH_AUTO)
 
@@ -393,11 +398,11 @@ def _submit(
 
 def _prepare_video(model: str, request: GenerationRequest, *, for_estimate: bool) -> KlingSubmit:
     label = _title(model)
-    _reject_ordered_media(request, label)
     if request.audio_refs:
         raise ValidationError(f"{label} 不支持参考音频")
     if model == "kling-4.5-preview":
         return _video_45(request, label, for_estimate=for_estimate)
+    _reject_ordered_media(request, label)
     if model == "kling-4.0":
         prompt = _prompt_40(request, required=not for_estimate, label=label)
         return _video_40(request, prompt, label, flash=False, for_estimate=for_estimate)
@@ -466,9 +471,10 @@ def _weighted_prompt(
     max_other: int,
     required: bool,
     label: str,
+    text_override: str | None = None,
 ) -> str:
     """按字符加权计长:E/max_en + N/max_other ≤ 1,并归一媒体引用标记。"""
-    text = request.prompt or ""
+    text = text_override if text_override is not None else (request.prompt or "")
     if required and not text.strip():
         raise ValidationError(f"{label} 必须填写提示词")
     english = sum(1 for ch in text if ord(ch) < 128)
@@ -478,12 +484,116 @@ def _weighted_prompt(
     return _normalize_media_mentions(text)
 
 
-def _prompt_45(request: GenerationRequest, *, required: bool, label: str) -> str:
-    return _weighted_prompt(request, max_en=52000, max_other=22000, required=required, label=label)
+def _prompt_45(
+    request: GenerationRequest,
+    *,
+    required: bool,
+    label: str,
+    text_override: str | None = None,
+) -> str:
+    return _weighted_prompt(
+        request,
+        max_en=52000,
+        max_other=22000,
+        required=required,
+        label=label,
+        text_override=text_override,
+    )
+
+
+def _media_url_for_kling(url: str | None, data: bytes | None, *, label: str, for_estimate: bool) -> str:
+    if for_estimate:
+        return ""
+    if data:
+        return _b64(data, label)
+    clean = (url or "").strip()
+    if not clean:
+        raise ValidationError(f"{label} 的参考图是空的")
+    if clean.lower().startswith("data:") and "," in clean:
+        payload = clean.split(",", 1)[1].strip()
+        if not payload:
+            raise ValidationError(f"{label} 的参考图是空的")
+        return payload
+    return clean
+
+
+def _images_45(request: GenerationRequest, *, label: str, for_estimate: bool) -> tuple[list[str], list[str]]:
+    """提取 4.5 Preview 图片与角色列表(支持 ordered_content 与扁平 images)。
+
+    ordered_content 有图片项时以其为准并按内容去重,与 labeled_prompt_from_ordered_content 的
+    [@参考图片N] 序号严格对齐;拒绝参考视频/音频。
+    """
+    oc_blobs: list[str] = []
+    oc_roles: list[str] = []
+    seen_keys: set[str] = set()
+    for item in request.ordered_content:
+        if item.type == ContentItemType.TEXT:
+            continue
+        if item.type == ContentItemType.DRAFT_TASK:
+            continue
+        media = item.media
+        if media is None:
+            continue
+        if media.kind == MediaKind.VIDEO or item.type == ContentItemType.VIDEO:
+            raise ValidationError(f"{label} 不支持参考视频")
+        if media.kind == MediaKind.AUDIO or item.type == ContentItemType.AUDIO:
+            raise ValidationError(f"{label} 不支持参考音频")
+        key = media_ref_cache_key(media)
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        oc_blobs.append(_media_url_for_kling(media.url, media.data, label=label, for_estimate=for_estimate))
+        role = (media.role or item.role or "").strip().lower()
+        oc_roles.append(role)
+    if oc_blobs:
+        if len(oc_blobs) > 9:
+            raise ValidationError(f"{label} 最多 9 张参考图,当前 {len(oc_blobs)} 张")
+        return oc_blobs, oc_roles
+    return _images(request, maximum=9, label=label, for_estimate=for_estimate), []
+
+
+def _resolve_45_reference_mode(
+    request: GenerationRequest,
+    *,
+    count: int,
+    oc_roles: list[str],
+    label: str,
+) -> bool:
+    """判定 4.5 Preview 图生走多图参考(True)还是首尾帧(False)。"""
+    frame_mode = _choice(request, "frame_mode", _FRAME_MODE_45_SET, "auto", label)
+    if count == 0:
+        return False
+    has_keyframe = any(role in _KEYFRAME_ROLE_45 for role in oc_roles)
+    has_refer = any(role in _REFER_ROLE_45 for role in oc_roles)
+    if has_keyframe and has_refer:
+        raise ValidationError(f"{label} 首尾帧与多图参考不可混用")
+    if oc_roles and has_keyframe:
+        first_count = sum(1 for role in oc_roles if role in {"first", "first_frame"})
+        last_count = sum(1 for role in oc_roles if role in {"last", "last_frame"})
+        if first_count > 1 or last_count > 1:
+            raise ValidationError(f"{label} 首帧与尾帧各最多 1 张")
+        if last_count and not first_count:
+            raise ValidationError(f"{label} 不支持仅传尾帧")
+    if frame_mode == "reference":
+        if has_keyframe:
+            raise ValidationError(f"{label} 首尾帧与多图参考不可混用")
+        return True
+    if frame_mode == "first_last":
+        if has_refer:
+            raise ValidationError(f"{label} 首尾帧与多图参考不可混用")
+        if count > 2:
+            raise ValidationError(
+                f"{label} 首尾帧模式最多 2 张图片(首帧+尾帧),当前 {count} 张;多图请切换 frame_mode=reference"
+            )
+        return False
+    # auto: 显式 refer 角色或 3~9 张图走多图参考;1~2 张默认首尾帧
+    if has_refer or count >= 3:
+        return True
+    return False
 
 
 def _video_45(request: GenerationRequest, label: str, *, for_estimate: bool) -> KlingSubmit:
-    """4.5 Preview 三路分发:文生 / 首尾帧图生 / 样片生正片(固定 1080p)。"""
+    """4.5 Preview 四路分发:文生 / 首尾帧图生 / 多图参考图生 / 样片生正片(固定 1080p)。"""
     draft_id = kling_draft_id_from_request(request)
     drafting = is_kling_draft_flag(request.params)
     if draft_id and drafting:
@@ -532,8 +642,12 @@ def _video_45(request: GenerationRequest, label: str, *, for_estimate: bool) -> 
         raise ValidationError(f"{label} 不支持主体")
     if _voice_ids(request, label):
         raise ValidationError(f"{label} 不支持音色")
-    prompt = _prompt_45(request, required=not for_estimate, label=label)
-    blobs = _images(request, maximum=2, label=label, for_estimate=for_estimate)
+    blobs, oc_roles = _images_45(request, label=label, for_estimate=for_estimate)
+    raw_prompt = request.prompt or ""
+    if not raw_prompt.strip() and request.ordered_content:
+        raw_prompt = labeled_prompt_from_ordered_content(request.ordered_content)
+    prompt = _prompt_45(request, required=not for_estimate, label=label, text_override=raw_prompt)
+    use_reference = _resolve_45_reference_mode(request, count=len(blobs), oc_roles=oc_roles, label=label)
     resolution = "480p" if drafting else _resolution(request, {"480p", "1080p"}, default="1080p", label=label)
     duration = _duration(request, set(range(3, 46)), label)
     prompt_mode = ""
@@ -562,10 +676,17 @@ def _video_45(request: GenerationRequest, label: str, *, for_estimate: bool) -> 
             yuan=yuan,
             is_draft=is_draft_out,
         )
-    contents: list[JsonValue] = [_prompt_item(prompt), _frame_item("first_frame", blobs[0], 1)]
-    if len(blobs) == 2:
-        contents.append(_frame_item("last_frame", blobs[1], 2))
     settings = {"resolution": resolution, "duration": duration}
+    if use_reference:
+        contents: list[JsonValue] = [
+            _prompt_item(prompt),
+            *(_frame_item("refer_image", blob, idx) for idx, blob in enumerate(blobs, start=1)),
+        ]
+        settings["aspect_ratio"] = _ratio(request, _VIDEO_RATIO_45_SET, default="adaptive", label=label)
+    else:
+        contents = [_prompt_item(prompt), _frame_item("first_frame", blobs[0], 1)]
+        if len(blobs) == 2:
+            contents.append(_frame_item("last_frame", blobs[1], 2))
     if prompt_mode:
         settings["prompt_mode"] = prompt_mode
     body = {

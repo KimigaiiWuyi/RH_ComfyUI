@@ -22,6 +22,7 @@ from ...utils.backends.kling.billing import video_yuan, cny_to_points, video_poi
 from ...utils.backends.kling.catalog import VIDEO_RATIOS, VIDEO_RATIOS_40, VIDEO_RATIOS_45
 from ...utils.backends.kling.channel import bindings_for
 from ...utils.backends.kling.payload import prepare
+from ...utils.backends.seedance.spec import VideoTaskShape
 
 _RATIOS = list(VIDEO_RATIOS)
 _RATIOS_40 = list(VIDEO_RATIOS_40)
@@ -77,7 +78,11 @@ class _KlingVideo(VideoPipelineModel):
                 default=cls._ratio_default,
                 values=list(cls._ratios),
                 title="宽高比",
-                description="文生视频使用。图生视频跟随首帧,不单独传纵横比。",
+                description=(
+                    "文生视频与多图参考使用。首尾帧图生跟随首帧,不单独传纵横比。"
+                    if cls._name == "kling-4.5-preview"
+                    else "文生视频使用。图生视频跟随首帧,不单独传纵横比。"
+                ),
             ),
             "resolution": PortSpec(
                 type=PortType.ENUM,
@@ -124,6 +129,18 @@ class _KlingVideo(VideoPipelineModel):
                 description=cls._video_role_help,
             )
         if cls._name == "kling-4.5-preview":
+            inputs["frame_mode"] = PortSpec(
+                type=PortType.ENUM,
+                default="auto",
+                values=["auto", "first_last", "reference"],
+                title="多图角色",
+                description=(
+                    "图生视频图片角色(首尾帧与多图参考不可混用):\n"
+                    "  - auto: 1~2 张默认首尾帧,3~9 张默认多图参考\n"
+                    "  - first_last: 首帧或首尾帧(1~2 张,画面比例跟随首帧)\n"
+                    "  - reference: 多图参考(1~9 张,支持自定义宽高比,提示词用 @image_1/@image_2 引用)"
+                ),
+            )
             inputs["prompt_mode"] = PortSpec(
                 type=PortType.ENUM,
                 default="director",
@@ -200,17 +217,32 @@ class _KlingVideo(VideoPipelineModel):
     async def prepare_request(self, request: GenerationRequest) -> GenerationRequest:
         """参考图提交前自动兜底：短边不足 300px 等比放大，宽高比超出 2:5–5:2 补白边。"""
         request = await super().prepare_request(request)
-        if not request.images:
+        if not request.images and not request.ordered_content:
             return request
-        from ...utils.image_process import prepare_seedance_image_bytes_async
+        from ...utils.core.types import ContentItem, ContentItemType
+        from ...utils.image_process import prepare_seedance_image_ref, prepare_seedance_image_bytes_async
 
-        prepared = await asyncio.gather(*[prepare_seedance_image_bytes_async(raw) for raw in request.images])
-        out_images: list[bytes] = []
-        for data, info in prepared:
-            if info:
-                logger.info(f"[{self.display_name}] 参考图预处理: {info}")
-            out_images.append(data)
-        request.images = out_images
+        if request.images:
+            prepared = await asyncio.gather(*[prepare_seedance_image_bytes_async(raw) for raw in request.images])
+            out_images: list[bytes] = []
+            for data, info in prepared:
+                if info:
+                    logger.info(f"[{self.display_name}] 参考图预处理: {info}")
+                out_images.append(data)
+            request.images = out_images
+        if request.ordered_content:
+
+            async def _prep_oc_item(item: ContentItem) -> ContentItem:
+                if item.type != ContentItemType.IMAGE or item.media is None:
+                    return item
+                new_media = await prepare_seedance_image_ref(item.media)
+                if new_media is item.media:
+                    return item
+                return ContentItem(type=item.type, media=new_media, role=item.role, text=item.text)
+
+            request.ordered_content = list(
+                await asyncio.gather(*[_prep_oc_item(item) for item in request.ordered_content])
+            )
         return request
 
     def estimate_cost(self, request: GenerationRequest) -> int:
@@ -233,10 +265,13 @@ class _KlingVideo(VideoPipelineModel):
 class Kling45PreviewVideo(_KlingVideo):
     _name = "kling-4.5-preview"
     _display = "Kling 4.5 Preview"
-    _description = "文生、首帧或首尾帧，支持 480p 样片与 1080p 样片生正片，3~45 秒"
+    _description = "文生、首尾帧(1~2张)或多图参考(1~9张)，支持 480p 样片与 1080p 样片生正片，3~45 秒"
     _knowledge = (
-        "0 张文生(支持 adaptive/16:9/9:16/1:1/4:3/3:4/21:9);1 张图=首帧,2 张图=首尾帧(按首帧、尾帧顺序,"
-        "提示词可用 @image_1/@image_2 引用)。时长 3~45 秒,分辨率 480p(样片) / 1080p(正片)。"
+        "0 张文生(支持 adaptive/16:9/9:16/1:1/4:3/3:4/21:9);图生支持「首尾帧」与「多图参考」两种互斥场景:"
+        "首尾帧(frame_mode=first_last,或 auto 且 1~2 张)仅首帧或首帧+尾帧,不支持仅尾帧,画面比例跟随首帧;"
+        "多图参考(frame_mode=reference,或 auto 且 3~9 张)支持 1~9 张参考图(refer_image),支持自定义宽高比,"
+        "提示词必填且通过 @image_1/@image_2 引用各图用途。首尾帧与多图参考不可混用。"
+        "时长 3~45 秒,分辨率 480p(样片) / 1080p(正片)。"
         "声音写在提示词中,没有独立开关。prompt_mode 默认 director,precision 需白名单。"
         "\n样片和正片是两轮,由用户分开确认。用户只说生成视频时走普通生成,不要擅自开样片,"
         "也不要在样片返回后同一轮自动接正片。用户明确要先看预览时才 draft=true(或 resolution=480p),"
@@ -246,16 +281,22 @@ class Kling45PreviewVideo(_KlingVideo):
     )
     _resolutions = ["1080p", "480p"]
     _duration = (3, 45)
-    _max_images = 2
+    _max_images = 9
     _allow_video = False
     _ratios = _RATIOS_45
     _ratio_default = "adaptive"
     _prompt_required = False
-    _prompt_help = "视频描述(正片轮次填写 draft_task_id 时留空,再传会报错)。"
+    _prompt_help = "视频描述(多图参考必填并引用 @image_1 等;正片轮次填写 draft_task_id 时留空,再传会报错)。"
     _point_cost = 750
     _audio_help = "4.5 Preview 的声音写在提示词(对白/环境声/配乐),没有独立开关;此项不改变上游请求与积分。"
-    _images_help = "0~2 张。0 张文生;1 张为首帧;2 张为首尾帧。正片轮次请留空。"
+    _images_help = (
+        "0~9 张。0 张文生;首尾帧模式 1~2 张(首帧/首尾帧);多图参考模式 1~9 张(提示词用 @image_1 引用)。正片轮次请留空。"
+    )
     _priority = 54
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.supported_shapes.add(VideoTaskShape.MULTIMODAL)
 
     def validate(self, request: GenerationRequest) -> None:
         apply_kling45_round_resolution(request)

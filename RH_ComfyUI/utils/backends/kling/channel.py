@@ -11,9 +11,10 @@ from urllib.parse import urlsplit
 
 from .api import KlingAPI
 from .config import api_key, access_key, max_concurrency, is_model_enabled, credentials_ready
-from .payload import prepare
+from .payload import KlingSubmit, prepare
 from ...audit_key import mask_api_key
 from ...core.types import NodeOutput
+from ...core.request import GenerationRequest
 from ....core.base.errors import ChannelError, GenerationError
 from ....core.channels.channel import ChannelBinding, ProviderChannel
 from ....core.channels.failure import Phase, FailureKind
@@ -79,9 +80,13 @@ class KlingChannel(ProviderChannel):
     def supports_remote_cancel(self) -> bool:
         return False
 
+    async def _prepare_submit(self, request: GenerationRequest) -> KlingSubmit:
+        """组装上游提交体;外部扩展子类可覆写以按需预处理输入媒体。"""
+        return prepare(self._model_name, request)
+
     async def invoke(self, **kwargs: Any) -> NodeOutput:
         request = kwargs["request"]
-        submit = prepare(self._model_name, request)
+        submit = await self._prepare_submit(request)
         self._runtime.inflight += 1
         try:
             return await self._runtime.api.run(submit, model_name=self._model_name)

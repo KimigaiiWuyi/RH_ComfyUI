@@ -10,9 +10,11 @@ import pytest
 from RH_ComfyUI.core import ValidationError
 from RH_ComfyUI.utils.core.types import (
     MediaRef,
+    MediaKind,
     NodeOutput,
     ContentItem,
     ContentItemType,
+    text_item,
     video_ref,
     draft_task_item,
 )
@@ -75,6 +77,14 @@ def _obj(value: object) -> dict[str, object]:
     return out
 
 
+def _img_oc(*, url: str | None = None, data: bytes | None = None, role: str | None = None) -> ContentItem:
+    return ContentItem(
+        type=ContentItemType.IMAGE,
+        media=MediaRef(kind=MediaKind.IMAGE, url=url, data=data, role=role),
+        role=role,
+    )
+
+
 def _items(value: object) -> list[dict[str, object]]:
     assert isinstance(value, list)
     return [_obj(item) for item in value]
@@ -86,7 +96,9 @@ def test_kling45_schema_exposes_draft_and_prompt_mode() -> None:
     assert node.name == "kling-4.5-preview"
     assert node.display_name == "Kling 4.5 Preview"
     assert node.inputs["prompt"].required is False
-    assert node.inputs["images"].max_items == 2
+    assert node.inputs["images"].max_items == 9
+    assert node.inputs["frame_mode"].default == "auto"
+    assert node.inputs["frame_mode"].values == ["auto", "first_last", "reference"]
     assert "video_refs" not in node.inputs
     assert node.inputs["resolution"].values == ["1080p", "480p"]
     assert node.inputs["ratio"].default == "adaptive"
@@ -142,8 +154,10 @@ def test_kling45_t2v_i2v_and_prompt_limits() -> None:
         prepare(KLING45_MODEL, _req("猫" * 22001))
 
     # 不支持的输入全部拒绝
-    with pytest.raises(ValidationError, match="最多 2 张"):
-        prepare(KLING45_MODEL, _req(images=[_PNG, _PNG, _PNG]))
+    with pytest.raises(ValidationError, match="最多 9 张"):
+        prepare(KLING45_MODEL, _req(images=[_PNG] * 10))
+    with pytest.raises(ValidationError, match="首尾帧模式最多 2 张"):
+        prepare(KLING45_MODEL, _req(images=[_PNG, _PNG, _PNG], params={"frame_mode": "first_last"}))
     with pytest.raises(ValidationError, match="参考视频"):
         prepare(KLING45_MODEL, _req(video_refs=[video_ref(url="https://cdn.example/a.mp4")]))
     with pytest.raises(ValidationError, match="主体"):
@@ -156,6 +170,148 @@ def test_kling45_t2v_i2v_and_prompt_limits() -> None:
         prepare(KLING45_MODEL, _req(duration=46))
     with pytest.raises(ValidationError, match="prompt_mode"):
         prepare(KLING45_MODEL, _req(params={"prompt_mode": "unknown"}))
+    with pytest.raises(ValidationError, match="frame_mode"):
+        prepare(KLING45_MODEL, _req(images=[_PNG], params={"frame_mode": "invalid"}))
+
+
+def test_kling45_multi_image_reference_and_ordered_content() -> None:
+    model = Kling45PreviewVideo()
+
+    # 1. 显式 frame_mode=reference: 1~9 张图走 refer_image,支持 settings.aspect_ratio
+    ref1 = _req(
+        "[@参考图片1] 是主角,走进霓虹雨夜街道",
+        images=[_PNG],
+        ratio="16:9",
+        resolution="1080p",
+        duration=15,
+        params={"frame_mode": "reference"},
+    )
+    model.validate(ref1)
+    sub1 = prepare(KLING45_MODEL, ref1)
+    assert sub1.path == "/image-to-video/kling-4.5-preview"
+    assert _obj(sub1.body["settings"]) == {
+        "resolution": "1080p",
+        "aspect_ratio": "16:9",
+        "duration": 15,
+    }
+    c1 = _items(sub1.body["contents"])
+    assert [c["type"] for c in c1] == ["prompt", "refer_image"]
+    assert c1[0]["text"] == "@image_1 是主角,走进霓虹雨夜街道"
+    assert c1[1]["id"] == "image_1"
+
+    # 2. auto 下 3~9 张图自动走多图参考,缺省 aspect_ratio=adaptive
+    ref9 = _req(
+        "参考 [@参考图片1] 到 [@参考图片9] 拍摄追逐戏",
+        images=[_PNG] * 9,
+        resolution="480p",
+        duration=10,
+        params={"draft": True},
+    )
+    model.validate(ref9)
+    sub9 = prepare(KLING45_MODEL, ref9)
+    assert sub9.is_draft is True
+    assert _obj(sub9.body["settings"]) == {
+        "resolution": "480p",
+        "aspect_ratio": "adaptive",
+        "duration": 10,
+    }
+    c9 = _items(sub9.body["contents"])
+    assert [c["type"] for c in c9] == ["prompt"] + ["refer_image"] * 9
+    assert [c["id"] for c in c9[1:]] == [f"image_{i}" for i in range(1, 10)]
+
+    # 3. ordered_content 多图参考(重复图去重 + URL 透传 + 自动重建 @image_N 提示词)
+    oc_req = _req(
+        "",
+        ratio="21:9",
+        duration=12,
+        ordered_content=[
+            text_item("男主"),
+            _img_oc(url="https://cdn.example/actor.png", role="reference"),
+            text_item("驾驶"),
+            _img_oc(url="https://cdn.example/car.png", role="reference"),
+            text_item("回头看向"),
+            _img_oc(url="https://cdn.example/actor.png", role="reference"),
+        ],
+        params={"frame_mode": "reference"},
+    )
+    model.validate(oc_req)
+    sub_oc = prepare(KLING45_MODEL, oc_req)
+    assert sub_oc.path == "/image-to-video/kling-4.5-preview"
+    assert _obj(sub_oc.body["settings"]) == {
+        "resolution": "1080p",
+        "aspect_ratio": "21:9",
+        "duration": 12,
+    }
+    c_oc = _items(sub_oc.body["contents"])
+    assert [c["type"] for c in c_oc] == ["prompt", "refer_image", "refer_image"]
+    assert c_oc[0]["text"] == "男主 @image_1 驾驶 @image_2 回头看向 @image_1 "
+    assert c_oc[1] == {"type": "refer_image", "url": "https://cdn.example/actor.png", "id": "image_1"}
+    assert c_oc[2] == {"type": "refer_image", "url": "https://cdn.example/car.png", "id": "image_2"}
+
+    # 4. 首尾帧与多图参考不可混用;不支持仅尾帧;不支持 OC 里的视频/音频
+    with pytest.raises(ValidationError, match="不可混用"):
+        prepare(
+            KLING45_MODEL,
+            _req(
+                "混用",
+                ordered_content=[
+                    _img_oc(url="https://cdn.example/a.png", role="first_frame"),
+                    _img_oc(url="https://cdn.example/b.png", role="reference"),
+                ],
+            ),
+        )
+    with pytest.raises(ValidationError, match="不可混用"):
+        prepare(
+            KLING45_MODEL,
+            _req(
+                "混用",
+                ordered_content=[_img_oc(url="https://cdn.example/a.png", role="first_frame")],
+                params={"frame_mode": "reference"},
+            ),
+        )
+    with pytest.raises(ValidationError, match="仅传尾帧"):
+        prepare(
+            KLING45_MODEL,
+            _req(
+                "仅尾帧",
+                ordered_content=[_img_oc(url="https://cdn.example/b.png", role="last_frame")],
+            ),
+        )
+    with pytest.raises(ValidationError, match="各最多 1 张"):
+        prepare(
+            KLING45_MODEL,
+            _req(
+                "双首帧",
+                ordered_content=[
+                    _img_oc(url="https://cdn.example/a.png", role="first_frame"),
+                    _img_oc(url="https://cdn.example/b.png", role="first_frame"),
+                ],
+            ),
+        )
+    with pytest.raises(ValidationError, match="参考视频"):
+        prepare(
+            KLING45_MODEL,
+            _req(
+                "带视频",
+                ordered_content=[
+                    ContentItem(
+                        type=ContentItemType.VIDEO,
+                        media=MediaRef(kind=MediaKind.VIDEO, url="https://cdn.example/v.mp4"),
+                    )
+                ],
+            ),
+        )
+    with pytest.raises(ValidationError, match="必须填写提示词"):
+        prepare(KLING45_MODEL, _req("", images=[_PNG], params={"frame_mode": "reference"}))
+
+
+def test_kling45_parse_error_supports_msg_fallback() -> None:
+    from RH_ComfyUI.core import ChannelError
+    from RH_ComfyUI.utils.backends.kling.parse import raise_if_error
+
+    with pytest.raises(ChannelError, match="参数不合法") as exc_info:
+        raise_if_error(200, {"code": 1201, "msg": "参数不合法"}, stage="create")
+    assert exc_info.value.user_message == "参数不合法"
 
 
 def test_kling45_draft_flag_forces_480p_and_omits_wire_draft_field() -> None:
@@ -533,6 +689,7 @@ def test_find_kling_draft_origin_against_real_sqlite(monkeypatch: pytest.MonkeyP
 
 def _real_png(w: int, h: int) -> bytes:
     from io import BytesIO
+
     from PIL import Image
 
     buf = BytesIO()
@@ -542,6 +699,7 @@ def _real_png(w: int, h: int) -> bytes:
 
 def _image_size(data: bytes) -> tuple[int, int]:
     from io import BytesIO
+
     from PIL import Image
 
     with Image.open(BytesIO(data)) as img:
@@ -577,5 +735,24 @@ def test_kling_video_prepare_request_upscales_and_pads_reference_images() -> Non
         out_ok = await model45.prepare_request(_req(images=[_real_png(640, 360)]))
         assert _image_size(out_ok.images[0]) == (640, 360)
 
-    asyncio.run(_go())
+        # 4) ordered_content 里的参考图同样自动放大/补白边
+        out_oc = await model45.prepare_request(
+            _req(
+                "多图参考",
+                ordered_content=[
+                    _img_oc(data=_real_png(150, 200), role="reference"),
+                    _img_oc(data=_real_png(1200, 300), role="reference"),
+                ],
+                params={"frame_mode": "reference"},
+            )
+        )
+        m1 = out_oc.ordered_content[0].media
+        m2 = out_oc.ordered_content[1].media
+        assert m1 is not None and m1.data is not None
+        assert m2 is not None and m2.data is not None
+        ow1, oh1 = _image_size(m1.data)
+        ow2, oh2 = _image_size(m2.data)
+        assert ow1 >= 300 and oh1 >= 300
+        assert ow2 >= 300 and oh2 >= 300 and 0.40 <= (ow2 / oh2) <= 2.50
 
+    asyncio.run(_go())

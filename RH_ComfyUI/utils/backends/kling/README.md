@@ -19,9 +19,11 @@
 `kling-3.0` / `kling-o1` / `kling-2.6` / `kling-2.5-turbo`。`kling-3.0` 在无参考视频、
 主体和第三张图时走文生或图生;否则走 `/omni-video/kling-3.0-omni`。
 
-`kling-4.5-preview` 三路分发:纯提示词走 `/text-to-video/kling-4.5-preview`(比例支持
-`adaptive`/`16:9`/`9:16`/`1:1`/`4:3`/`3:4`/`21:9`,默认 `adaptive`);1~2 张图走
-`/image-to-video/kling-4.5-preview`(首帧 + 可选尾帧,不传纵横比);传入 `draft_task_id`
+`kling-4.5-preview` 四路分发:纯提示词走 `/text-to-video/kling-4.5-preview`(比例支持
+`adaptive`/`16:9`/`9:16`/`1:1`/`4:3`/`3:4`/`21:9`,默认 `adaptive`);图生走
+`/image-to-video/kling-4.5-preview`,支持「首尾帧」(`first_frame` + 可选 `last_frame`,
+1~2 张,不传纵横比)与「多图参考」(`refer_image`,1~9 张,支持 `settings.aspect_ratio`,
+`frame_mode=reference` 或 `auto` 且 3~9 张触发,首尾帧与多图参考不可混用);传入 `draft_task_id`
 走 `/draft-to-video/kling-4.5-preview`(固定 `1080p`,不传提示词/素材/时长/比例/`prompt_mode`)。
 时长 3~45 秒,分辨率 `480p`(样片)/`1080p`(正片),提示词按英文 ≤52000 / 非英文 ≤22000 加权计长,
 支持 `prompt_mode` (`director`/`precision`)。480p 样片生成成功后返回 `outputs[].id` 作为
