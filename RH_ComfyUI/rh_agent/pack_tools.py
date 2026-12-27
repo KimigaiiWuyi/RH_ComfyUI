@@ -118,7 +118,7 @@ def _format_size(size_bytes: int) -> str:
 
 async def _load_rm_file_entry(rid: str, index: int) -> tuple[_MediaEntry | None, str]:
     try:
-        raw = RM.peek(rid)
+        raw = await RM.apeek(rid)
     except ValueError:
         return None, f"{rid}: 文件资源不存在或已过期"
     if not isinstance(raw, str) or "|" not in raw:
@@ -413,7 +413,7 @@ async def rh_pack_media_zip(
             handle = persisted.artifact_id
         else:
             b64 = await asyncio.to_thread(_b64_encode, vol.data)
-            fil_id = RM.register_file(f"{display_name}|{b64}")
+            fil_id = await RM.aregister_file(f"{display_name}|{b64}")
             if fil_id is None:
                 errors.append(f"{display_name}: 注册文件资源失败（超过 10MB 上限）")
                 continue

@@ -52,7 +52,7 @@ async def _load_audio_bytes(
 
     if rid.startswith("fil_"):
         try:
-            raw = RM.peek(rid)
+            raw = await RM.apeek(rid)
         except ValueError:
             return None, f"{label} {rid} 不存在或已过期"
         if not isinstance(raw, str) or "|" not in raw:
@@ -205,7 +205,7 @@ async def generate_cover(
             "不要切换到 generate_speech（IndexTTS2 / IndexTTS2.5 等 TTS 模型）替代翻唱。"
         )
 
-    aud_id = RM.register_audio(result.data)
+    aud_id = await RM.aregister_audio(result.data)
     hint = format_rm_resource_hint("audio", [aud_id])
     return f"✅ AI 翻唱完成！使用模型: {result.model_used}，消耗 {result.cost_points} 积分。\n{hint}"
 
