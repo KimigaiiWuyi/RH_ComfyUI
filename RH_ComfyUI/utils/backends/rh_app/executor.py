@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from .api import rh_app_api
+from .api import rh_app_api, format_rh_error
 from ..base import Adapter
 from ...audit_key import mask_api_key
 from ...core.types import NodeOutput, ProgressEvent, CapabilityManifest
@@ -106,8 +106,7 @@ class RHAppAdapter(Adapter):
         submit_result = await self.api.submit_task(webapp_id, node_info_list)
         task_id = submit_result.get("taskId")
         if not task_id:
-            error = submit_result.get("errorMessage", "未知错误")
-            raise RuntimeError(f"[RHApp] 提交任务失败: {error}")
+            raise RuntimeError(f"[RHApp] 提交任务失败: {format_rh_error(submit_result)}")
 
         # 落库 vendor_task_id 供 resume;无 AI 应用 cancel API → 不挂 cancel_remote
         from ....core.dispatch.active_tasks import get_active_task_registry

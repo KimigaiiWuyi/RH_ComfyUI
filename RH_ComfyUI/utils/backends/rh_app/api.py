@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Mapping, Optional
 
 import httpx
 
@@ -39,10 +39,41 @@ def _rh_business_code(data: Dict[str, Any]) -> Optional[int]:
         return None
 
 
+def _extract_rh_error_text(data: Mapping[str, object]) -> str:
+    """按 RunningHub OpenAPI 常见字段顺序提取可读错误文本。"""
+    for field in ("msg", "errorMessage", "message"):
+        if field in data:
+            raw = data[field]
+            if isinstance(raw, str) and raw.strip():
+                return raw.strip()
+    return ""
+
+
+def format_rh_error(data: Mapping[str, object]) -> str:
+    """格式化 RunningHub 业务错误,保留错误码与真实文案避免被吞成未知错误。"""
+    msg = _extract_rh_error_text(data)
+    code_text = ""
+    for field in ("code", "errorCode"):
+        if field in data:
+            raw = data[field]
+            if raw is not None and not isinstance(raw, bool):
+                candidate = str(raw).strip()
+                if candidate:
+                    code_text = f"{field}={candidate}"
+                    break
+    if msg and code_text:
+        return f"{code_text} {msg}"
+    if msg:
+        return msg
+    if code_text:
+        return f"{code_text} {dict(data)}"
+    return f"未知错误: {dict(data)}" if data else "未知错误"
+
+
 def _rh_queue_full_reason(data: Dict[str, Any]) -> Optional[str]:
     """若响应表示 RH 并发/队列已满,返回可读原因;否则 None。"""
     code = _rh_business_code(data)
-    msg = str(data.get("msg") or data.get("errorMessage") or data.get("message") or "")
+    msg = _extract_rh_error_text(data)
     marker = msg.strip().upper()
     if code in _RH_QUEUE_FULL_CODES:
         return f"code={code} {msg or 'queue full'}".strip()
@@ -143,11 +174,14 @@ class RHAppAPI:
             response.raise_for_status()
             data = response.json()
 
-        if data.get("code") != 0:
-            msg = data.get("message", "未知错误")
-            raise RuntimeError(f"[RHApp] 文件上传失败: {msg}")
+        if not isinstance(data, dict):
+            raise RuntimeError(f"[RHApp] 文件上传返回异常: {data}")
 
-        file_name = data.get("data", {}).get("fileName")
+        if data.get("code") != 0:
+            raise RuntimeError(f"[RHApp] 文件上传失败: {format_rh_error(data)}")
+
+        payload = data.get("data")
+        file_name = payload.get("fileName") if isinstance(payload, dict) else None
         if not file_name:
             raise RuntimeError(f"[RHApp] 文件上传返回异常: {data}")
 
@@ -299,7 +333,7 @@ class RHAppAPI:
                 from ....core.telemetry.wire_capture import set_vendor_raw
 
                 set_vendor_raw(result)
-                error_msg = result.get("errorMessage", "未知错误")
+                error_msg = _extract_rh_error_text(result) or "未知错误"
                 failed_reason = result.get("failedReason", {})
                 if isinstance(failed_reason, dict) and failed_reason:
                     node_name = failed_reason.get("node_name", "")
