@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 from typing import ClassVar
 
 from gsuid_core.logger import logger
 
 from ..bridge import VideoPipelineModel
 from ...core.base.errors import ValidationError
-from ...utils.core.types import PortSpec, PortType, CapabilityManifest
+from ...utils.core.types import PortSpec, PortType, ContentItem, ContentItemType, CapabilityManifest
 from ...utils.core.request import TaskType, GenerationRequest
 from ...utils.core.pipeline import NodeDef
 from ...core.channels.channel import ChannelBinding
@@ -49,6 +50,7 @@ class _KlingVideo(VideoPipelineModel):
     _priority: ClassVar[int] = 48
     _audio_help: ClassVar[str] = "是否生成有声视频"
     _images_help: ClassVar[str] = "0 张为文生。1 张为首帧。支持尾帧的模型可以再给 1 张。"
+    _ratio_help: ClassVar[str] = "文生视频使用。图生视频跟随首帧,不单独传纵横比。"
     _video_role_help: ClassVar[str] = "feature: 特征参考,只可配首帧且无声。base: 编辑该视频,不能配首尾帧。"
 
     def __init__(self) -> None:
@@ -78,11 +80,7 @@ class _KlingVideo(VideoPipelineModel):
                 default=cls._ratio_default,
                 values=list(cls._ratios),
                 title="宽高比",
-                description=(
-                    "文生视频与多图参考使用。首尾帧图生跟随首帧,不单独传纵横比。"
-                    if cls._name == "kling-4.5-preview"
-                    else "文生视频使用。图生视频跟随首帧,不单独传纵横比。"
-                ),
+                description=cls._ratio_help,
             ),
             "resolution": PortSpec(
                 type=PortType.ENUM,
@@ -219,7 +217,6 @@ class _KlingVideo(VideoPipelineModel):
         request = await super().prepare_request(request)
         if not request.images and not request.ordered_content:
             return request
-        from ...utils.core.types import ContentItem, ContentItemType
         from ...utils.image_process import prepare_seedance_image_ref, prepare_seedance_image_bytes_async
 
         if request.images:
@@ -238,7 +235,7 @@ class _KlingVideo(VideoPipelineModel):
                 new_media = await prepare_seedance_image_ref(item.media)
                 if new_media is item.media:
                     return item
-                return ContentItem(type=item.type, media=new_media, role=item.role, text=item.text)
+                return dataclasses.replace(item, media=new_media)
 
             request.ordered_content = list(
                 await asyncio.gather(*[_prep_oc_item(item) for item in request.ordered_content])
@@ -285,6 +282,7 @@ class Kling45PreviewVideo(_KlingVideo):
     _allow_video = False
     _ratios = _RATIOS_45
     _ratio_default = "adaptive"
+    _ratio_help = "文生视频与多图参考使用。首尾帧图生跟随首帧,不单独传纵横比。"
     _prompt_required = False
     _prompt_help = "视频描述(多图参考必填并引用 @image_1 等;正片轮次填写 draft_task_id 时留空,再传会报错)。"
     _point_cost = 750

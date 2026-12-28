@@ -64,8 +64,9 @@ def _code(payload: dict[str, object]) -> int | None:
 
 def _message(payload: dict[str, object]) -> str:
     for key in ("message", "msg"):
-        if key in payload and isinstance(payload[key], str) and payload[key].strip():
-            return payload[key]
+        value = payload[key] if key in payload else None
+        if isinstance(value, str) and value.strip():
+            return value
     return ""
 
 

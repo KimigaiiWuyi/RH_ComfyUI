@@ -53,7 +53,9 @@ _VIDEO_RATIO_40_OMNI = {*_VIDEO_RATIO_40_SET, "adaptive"}
 _VIDEO_RATIO_45_SET = set(VIDEO_RATIOS_45)
 _PROMPT_MODE_45_SET = {"director", "precision"}
 _FRAME_MODE_45_SET = {"auto", "first_last", "reference"}
-_KEYFRAME_ROLE_45 = {"first", "first_frame", "last", "last_frame"}
+_FIRST_ROLE_45 = {"first", "first_frame"}
+_LAST_ROLE_45 = {"last", "last_frame"}
+_KEYFRAME_ROLE_45 = _FIRST_ROLE_45 | _LAST_ROLE_45
 _REFER_ROLE_45 = {"refer", "refer_image", "reference"}
 _IMAGE_RATIO_SET = set(IMAGE_RATIOS)
 _IMAGE_RATIO_AUTO = set(IMAGE_RATIOS_WITH_AUTO)
@@ -464,17 +466,8 @@ def _video_turbo(request: GenerationRequest, prompt: str, label: str, *, for_est
     )
 
 
-def _weighted_prompt(
-    request: GenerationRequest,
-    *,
-    max_en: int,
-    max_other: int,
-    required: bool,
-    label: str,
-    text_override: str | None = None,
-) -> str:
+def _weighted_prompt(text: str, *, max_en: int, max_other: int, required: bool, label: str) -> str:
     """按字符加权计长:E/max_en + N/max_other ≤ 1,并归一媒体引用标记。"""
-    text = text_override if text_override is not None else (request.prompt or "")
     if required and not text.strip():
         raise ValidationError(f"{label} 必须填写提示词")
     english = sum(1 for ch in text if ord(ch) < 128)
@@ -484,21 +477,8 @@ def _weighted_prompt(
     return _normalize_media_mentions(text)
 
 
-def _prompt_45(
-    request: GenerationRequest,
-    *,
-    required: bool,
-    label: str,
-    text_override: str | None = None,
-) -> str:
-    return _weighted_prompt(
-        request,
-        max_en=52000,
-        max_other=22000,
-        required=required,
-        label=label,
-        text_override=text_override,
-    )
+def _prompt_45(text: str, *, required: bool, label: str) -> str:
+    return _weighted_prompt(text, max_en=52000, max_other=22000, required=required, label=label)
 
 
 def _media_url_for_kling(url: str | None, data: bytes | None, *, label: str, for_estimate: bool) -> str:
@@ -514,7 +494,9 @@ def _media_url_for_kling(url: str | None, data: bytes | None, *, label: str, for
         if not payload:
             raise ValidationError(f"{label} 的参考图是空的")
         return payload
-    return clean
+    if clean.lower().startswith(("http://", "https://")):
+        return clean
+    raise ValidationError(f"{label} 的参考图只接受图片数据或可访问的 http(s) URL")
 
 
 def _images_45(request: GenerationRequest, *, label: str, for_estimate: bool) -> tuple[list[str], list[str]]:
@@ -529,14 +511,12 @@ def _images_45(request: GenerationRequest, *, label: str, for_estimate: bool) ->
     for item in request.ordered_content:
         if item.type == ContentItemType.TEXT:
             continue
-        if item.type == ContentItemType.DRAFT_TASK:
-            continue
         media = item.media
         if media is None:
             continue
-        if media.kind == MediaKind.VIDEO or item.type == ContentItemType.VIDEO:
+        if media.kind == MediaKind.VIDEO:
             raise ValidationError(f"{label} 不支持参考视频")
-        if media.kind == MediaKind.AUDIO or item.type == ContentItemType.AUDIO:
+        if media.kind == MediaKind.AUDIO:
             raise ValidationError(f"{label} 不支持参考音频")
         key = media_ref_cache_key(media)
         if key in seen_keys:
@@ -545,6 +525,8 @@ def _images_45(request: GenerationRequest, *, label: str, for_estimate: bool) ->
         oc_blobs.append(_media_url_for_kling(media.url, media.data, label=label, for_estimate=for_estimate))
         role = (media.role or item.role or "").strip().lower()
         oc_roles.append(role)
+    # ordered_content 的图片是权威来源;OC 有图时扁平 images 被忽略
+    # (与 Seedance 一致,画布侧本来就双写两份)。
     if oc_blobs:
         if len(oc_blobs) > 9:
             raise ValidationError(f"{label} 最多 9 张参考图,当前 {len(oc_blobs)} 张")
@@ -567,18 +549,11 @@ def _resolve_45_reference_mode(
     has_refer = any(role in _REFER_ROLE_45 for role in oc_roles)
     if has_keyframe and has_refer:
         raise ValidationError(f"{label} 首尾帧与多图参考不可混用")
-    if oc_roles and has_keyframe:
-        first_count = sum(1 for role in oc_roles if role in {"first", "first_frame"})
-        last_count = sum(1 for role in oc_roles if role in {"last", "last_frame"})
-        if first_count > 1 or last_count > 1:
-            raise ValidationError(f"{label} 首帧与尾帧各最多 1 张")
-        if last_count and not first_count:
-            raise ValidationError(f"{label} 不支持仅传尾帧")
     if frame_mode == "reference":
         if has_keyframe:
             raise ValidationError(f"{label} 首尾帧与多图参考不可混用")
         return True
-    if frame_mode == "first_last":
+    if frame_mode == "first_last" or has_keyframe:
         if has_refer:
             raise ValidationError(f"{label} 首尾帧与多图参考不可混用")
         if count > 2:
@@ -587,9 +562,37 @@ def _resolve_45_reference_mode(
             )
         return False
     # auto: 显式 refer 角色或 3~9 张图走多图参考;1~2 张默认首尾帧
-    if has_refer or count >= 3:
-        return True
-    return False
+    return has_refer or count >= 3
+
+
+def _order_keyframes_45(blobs: list[str], roles: list[str], label: str) -> list[int]:
+    """首尾帧按角色归位:显式 first/last 各占其位,无角色图按序补空位(先首后尾)。返回原下标序列。"""
+    if not roles:
+        return list(range(len(blobs)))
+    first_idx: int | None = None
+    last_idx: int | None = None
+    for idx, role in enumerate(roles):
+        if role in _FIRST_ROLE_45:
+            if first_idx is not None:
+                raise ValidationError(f"{label} 首帧/尾帧各最多 1 张")
+            first_idx = idx
+        elif role in _LAST_ROLE_45:
+            if last_idx is not None:
+                raise ValidationError(f"{label} 首帧/尾帧各最多 1 张")
+            last_idx = idx
+    for idx, role in enumerate(roles):
+        if role in _KEYFRAME_ROLE_45:
+            continue
+        if first_idx is None:
+            first_idx = idx
+        elif last_idx is None:
+            last_idx = idx
+    if first_idx is None:
+        raise ValidationError(f"{label} 不支持仅传尾帧")
+    ordered = [first_idx]
+    if last_idx is not None:
+        ordered.append(last_idx)
+    return ordered
 
 
 def _video_45(request: GenerationRequest, label: str, *, for_estimate: bool) -> KlingSubmit:
@@ -646,7 +649,7 @@ def _video_45(request: GenerationRequest, label: str, *, for_estimate: bool) -> 
     raw_prompt = request.prompt or ""
     if not raw_prompt.strip() and request.ordered_content:
         raw_prompt = labeled_prompt_from_ordered_content(request.ordered_content)
-    prompt = _prompt_45(request, required=not for_estimate, label=label, text_override=raw_prompt)
+    prompt = _prompt_45(raw_prompt, required=not for_estimate, label=label)
     use_reference = _resolve_45_reference_mode(request, count=len(blobs), oc_roles=oc_roles, label=label)
     resolution = "480p" if drafting else _resolution(request, {"480p", "1080p"}, default="1080p", label=label)
     duration = _duration(request, set(range(3, 46)), label)
@@ -684,9 +687,20 @@ def _video_45(request: GenerationRequest, label: str, *, for_estimate: bool) -> 
         ]
         settings["aspect_ratio"] = _ratio(request, _VIDEO_RATIO_45_SET, default="adaptive", label=label)
     else:
-        contents = [_prompt_item(prompt), _frame_item("first_frame", blobs[0], 1)]
-        if len(blobs) == 2:
-            contents.append(_frame_item("last_frame", blobs[1], 2))
+        order = _order_keyframes_45(blobs, oc_roles, label)
+        ordered = [blobs[idx] for idx in order]
+        if order != list(range(len(order))):
+            # 图片换了位置,提示词里的 @image_N 也要从 OC 序号映射到线上序号。
+            mention_map = {orig + 1: pos + 1 for pos, orig in enumerate(order)}
+
+            def _remap(m: re.Match[str]) -> str:
+                num = int(m.group(1))
+                return f"@image_{mention_map[num]}" if num in mention_map else m.group(0)
+
+            prompt = re.sub(r"@image_(\d+)", _remap, prompt)
+        contents = [_prompt_item(prompt), _frame_item("first_frame", ordered[0], 1)]
+        if len(ordered) == 2:
+            contents.append(_frame_item("last_frame", ordered[1], 2))
     if prompt_mode:
         settings["prompt_mode"] = prompt_mode
     body = {
@@ -706,7 +720,7 @@ def _video_45(request: GenerationRequest, label: str, *, for_estimate: bool) -> 
 
 
 def _prompt_40(request: GenerationRequest, *, required: bool, label: str) -> str:
-    return _weighted_prompt(request, max_en=26000, max_other=11000, required=required, label=label)
+    return _weighted_prompt(request.prompt or "", max_en=26000, max_other=11000, required=required, label=label)
 
 
 _FRAME_ROLE_ALIASES: dict[str, str] = {

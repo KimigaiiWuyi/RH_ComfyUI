@@ -756,3 +756,155 @@ def test_kling_video_prepare_request_upscales_and_pads_reference_images() -> Non
         assert ow2 >= 300 and oh2 >= 300 and 0.40 <= (ow2 / oh2) <= 2.50
 
     asyncio.run(_go())
+
+
+def test_kling45_ordered_keyframes_reorder_and_fill() -> None:
+    # OC 反序 [last_frame(b), first_frame(a)] → 按角色归位,首尾帧模式不传纵横比
+    sub = prepare(
+        KLING45_MODEL,
+        _req(
+            "从 a 过渡到 b",
+            ordered_content=[
+                _img_oc(url="https://cdn.example/b.png", role="last_frame"),
+                _img_oc(url="https://cdn.example/a.png", role="first_frame"),
+            ],
+        ),
+    )
+    assert sub.path == "/image-to-video/kling-4.5-preview"
+    assert "aspect_ratio" not in _obj(sub.body["settings"])
+    contents = _items(sub.body["contents"])
+    assert [c["type"] for c in contents] == ["prompt", "first_frame", "last_frame"]
+    assert contents[1]["url"] == "https://cdn.example/a.png"
+    assert contents[2]["url"] == "https://cdn.example/b.png"
+
+    # OC [first_frame(a), 无角色(b)] → b 补到尾帧
+    sub_fill = prepare(
+        KLING45_MODEL,
+        _req(
+            "补位",
+            ordered_content=[
+                _img_oc(url="https://cdn.example/a.png", role="first_frame"),
+                _img_oc(url="https://cdn.example/b.png"),
+            ],
+        ),
+    )
+    c_fill = _items(sub_fill.body["contents"])
+    assert [c["type"] for c in c_fill] == ["prompt", "first_frame", "last_frame"]
+    assert c_fill[2]["url"] == "https://cdn.example/b.png"
+
+    # auto + 关键帧角色 + 3 张 → 首尾帧上限报错,不静默滑入多图参考
+    with pytest.raises(ValidationError, match="首尾帧模式最多 2 张"):
+        prepare(
+            KLING45_MODEL,
+            _req(
+                "三张",
+                ordered_content=[
+                    _img_oc(url="https://cdn.example/a.png", role="first_frame"),
+                    _img_oc(url="https://cdn.example/b.png", role="last_frame"),
+                    _img_oc(url="https://cdn.example/c.png"),
+                ],
+            ),
+        )
+
+    # 扁平 images 2 张 + frame_mode auto:顺序不变(首图首帧、次图尾帧)
+    flat = prepare(KLING45_MODEL, _req("扁平", images=[_PNG, _PNG], params={"frame_mode": "auto"}))
+    c_flat = _items(flat.body["contents"])
+    assert [c["type"] for c in c_flat] == ["prompt", "first_frame", "last_frame"]
+    assert c_flat[1]["id"] == "image_1" and c_flat[2]["id"] == "image_2"
+
+    # 反序 + 用户提示词带 [@参考图片N]:mentions 跟着线上 id 重排(b 是 OC#1,a 是 OC#2)
+    sub_m = prepare(
+        KLING45_MODEL,
+        _req(
+            "从 [@参考图片2] 过渡到 [@参考图片1]",
+            ordered_content=[
+                _img_oc(url="https://cdn.example/b.png", role="last_frame"),
+                _img_oc(url="https://cdn.example/a.png", role="first_frame"),
+            ],
+        ),
+    )
+    c_m = _items(sub_m.body["contents"])
+    assert c_m[0]["text"] == "从 @image_1 过渡到 @image_2"
+    assert sub_m.prompt == "从 @image_1 过渡到 @image_2"
+    assert c_m[1]["url"] == "https://cdn.example/a.png"
+    assert c_m[2]["url"] == "https://cdn.example/b.png"
+
+    # 空 prompt + OC 文本段(labeled prompt 路径)反序:mentions 同样跟着换
+    sub_l = prepare(
+        KLING45_MODEL,
+        _req(
+            "",
+            ordered_content=[
+                text_item("从"),
+                _img_oc(url="https://cdn.example/b.png", role="last_frame"),
+                text_item("过渡到"),
+                _img_oc(url="https://cdn.example/a.png", role="first_frame"),
+            ],
+        ),
+    )
+    c_l = _items(sub_l.body["contents"])
+    assert c_l[0]["text"] == "从 @image_2 过渡到 @image_1 "
+    assert c_l[1]["url"] == "https://cdn.example/a.png"
+    assert c_l[2]["url"] == "https://cdn.example/b.png"
+
+    # 顺序本就一致:prompt 原样不动
+    sub_same = prepare(
+        KLING45_MODEL,
+        _req(
+            "从 [@参考图片1] 过渡到 [@参考图片2]",
+            ordered_content=[
+                _img_oc(url="https://cdn.example/a.png", role="first_frame"),
+                _img_oc(url="https://cdn.example/b.png", role="last_frame"),
+            ],
+        ),
+    )
+    assert _items(sub_same.body["contents"])[0]["text"] == "从 @image_1 过渡到 @image_2"
+
+    # 不在映射里的编号(如 @image_12)原样保留,哪怕发生交换
+    sub_keep = prepare(
+        KLING45_MODEL,
+        _req(
+            "参考 @image_12 从 [@参考图片2] 起",
+            ordered_content=[
+                _img_oc(url="https://cdn.example/b.png", role="last_frame"),
+                _img_oc(url="https://cdn.example/a.png", role="first_frame"),
+            ],
+        ),
+    )
+    assert _items(sub_keep.body["contents"])[0]["text"] == "参考 @image_12 从 @image_1 起"
+
+
+def test_kling45_oc_url_scheme_and_flat_shadowing() -> None:
+    # 非 http(s)/data 的 URL 方案拒绝
+    with pytest.raises(ValidationError, match="只接受图片数据或可访问的 http"):
+        prepare(
+            KLING45_MODEL,
+            _req(
+                "asset",
+                ordered_content=[_img_oc(url="asset://abc", role="reference")],
+                params={"frame_mode": "reference"},
+            ),
+        )
+
+    # OC 有图时扁平 images 被忽略:wire 只有 OC 的 2 张 refer_image
+    sub = prepare(
+        KLING45_MODEL,
+        _req(
+            "双写",
+            images=[_PNG, _PNG, _PNG],
+            ordered_content=[
+                _img_oc(url="https://cdn.example/a.png", role="reference"),
+                _img_oc(url="https://cdn.example/b.png", role="reference"),
+            ],
+        ),
+    )
+    contents = _items(sub.body["contents"])
+    assert [c["type"] for c in contents] == ["prompt", "refer_image", "refer_image"]
+
+
+def test_kling45_parse_error_msg_fallback_after_empty_message() -> None:
+    from RH_ComfyUI.core import ChannelError
+    from RH_ComfyUI.utils.backends.kling.parse import raise_if_error
+
+    with pytest.raises(ChannelError, match="boom"):
+        raise_if_error(200, {"code": 1201, "message": "", "msg": "boom"}, stage="create")

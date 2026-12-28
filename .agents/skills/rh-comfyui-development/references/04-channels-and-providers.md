@@ -110,6 +110,11 @@ channel_registry.register_binding("gpt-image-2", MyAzureChannel())
 返回 False 自动让路),`invoke()` 出错抛 `ChannelError(retryable=True)`
 则切下一通道。
 
+兼容上游时优先**继承内置通道**而不是新写:`KlingChannel` 暴露 async 钩子
+`_prepare_submit(request) -> KlingSubmit`(默认调 `prepare()` 组装),
+子类可覆写它在组装前后预处理输入媒体(如把 base64 转存成 URL),
+其余建单/轮询/计费逻辑原样复用。
+
 ## 4.4 负载均衡与熔断(core/routing/balancer.py + core/channels/health.py)
 
 - 健康状态机(`core/channels/health.py::ChannelHealth`)用两级 key:

@@ -29,6 +29,20 @@
 支持 `prompt_mode` (`director`/`precision`)。480p 样片生成成功后返回 `outputs[].id` 作为
 `draft_id`(14 天有效,也兼容按任务号反查),按原价刊例 480p ¥0.4/s、1080p ¥1.5/s 独立计费。
 
+4.5 Preview 图生额外接受 `ordered_content`(只收图片项;视频/音频项直接拒绝):
+media/item 的 `role` 取 `first_frame`/`first`、`last_frame`/`last` 或
+`reference`/`refer`/`refer_image`(大小写不敏感)。首尾帧模式下按角色归位 ——
+显式首帧/尾帧各占其位(与书写顺序无关,各最多 1 张),无角色图按序补空位(先首后尾),
+不支持仅传尾帧。`frame_mode` 规则:`reference` 强制多图参考;`first_last` 强制首尾帧
+(>2 张报错);`auto` 下带关键帧角色即按首尾帧(>2 张报错,不静默滑入多图参考),
+否则显式 refer 角色或 ≥3 张走多图参考。`ordered_content` 里的图片是权威来源:
+OC 有图时扁平 `images` 被忽略(画布侧本来就双写两份)。OC 图片的 URL 只接受
+二进制 data、`data:` URI 或可访问的 http(s) URL,其余方案(`asset://`、相对路径等)拒绝。
+
+`KlingChannel._prepare_submit(request) -> KlingSubmit` 是 async 钩子:
+默认调 `prepare()` 组装;外部兼容供应商继承 `KlingChannel` 时可覆写它,
+在组装前后按需预处理输入媒体(如把 base64 转存成 URL)再返回 `KlingSubmit`。
+
 `kling-4.0` 三路分发:纯提示词走 `/text-to-video/kling-4.0`;只带关键帧图片走
 `/image-to-video/kling-4.0`(首帧/中间帧/尾帧,合计 ≤10 且 ≤ 时长+1,不传纵横比);
 带 refer 图、参考视频、主体、音色,或文生选了 `adaptive` 宽高比,走
