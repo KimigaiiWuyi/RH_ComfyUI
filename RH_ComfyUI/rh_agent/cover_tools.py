@@ -67,15 +67,14 @@ async def _load_audio_bytes(
         return data, ""
 
     if rid.startswith("res_"):
-        from gsuid_core.ai_core.planning.models import AIAgentArtifact
-        from gsuid_core.ai_core.planning.runtime import get_plan_context
-        from gsuid_core.ai_core.planning.kanban_tools import _artifact_access_allowed
+        from gsuid_core.ai_core.planning.workspace import read_artifact
 
-        art = await AIAgentArtifact.get_by_id(rid)
+        try:
+            art = await read_artifact(rid, ctx=ctx)
+        except PermissionError:
+            return None, f"{label} {rid} 无权读取跨任务树产物"
         if art is None:
             return None, f"{label} {rid} 产物不存在或已过期"
-        if not await _artifact_access_allowed(art=art, plan_ctx=get_plan_context(), ctx=ctx):
-            return None, f"{label} {rid} 无权读取跨任务树产物"
         if not art.payload_path:
             return None, f"{label} {rid} 不是音频文件产物"
         path = Path(art.payload_path)

@@ -140,15 +140,14 @@ async def _load_artifact_entry(
     *,
     ctx: RunContext[ToolContext],
 ) -> tuple[_MediaEntry | None, str]:
-    from gsuid_core.ai_core.planning.models import AIAgentArtifact
-    from gsuid_core.ai_core.planning.runtime import get_plan_context
-    from gsuid_core.ai_core.planning.kanban_tools import _artifact_access_allowed
+    from gsuid_core.ai_core.planning.workspace import read_artifact
 
-    art = await AIAgentArtifact.get_by_id(rid)
+    try:
+        art = await read_artifact(rid, ctx=ctx)
+    except PermissionError:
+        return None, f"{rid}: 无权读取跨任务树产物"
     if art is None:
         return None, f"{rid}: 产物不存在或已过期"
-    if not await _artifact_access_allowed(art=art, plan_ctx=get_plan_context(), ctx=ctx):
-        return None, f"{rid}: 无权读取跨任务树产物"
     if art.payload_path:
         path = Path(art.payload_path)
         if not await asyncio.to_thread(path.is_file):

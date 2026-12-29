@@ -7,12 +7,11 @@
 2. 桶内按"输入档案"匹配:节点用 inputs 端口声明它接受的输入形状
    (图片数量 min/max、是否接受音/视频参考),只有与请求实际输入兼容的节点入选
 3. 可用性过滤:对候选逐个 check_available()(纯配置读取,开销很低),剔除未配置后端
-4. AI Agent 推荐(可选)
-5. 优先级 + 随机:从可用候选里按 capabilities.priority 取最高优先级组,组内随机
+4. 优先级 + 随机:从可用候选里按 capabilities.priority 取最高优先级组,组内随机
 
 策略顺序:
 - 用户显式 model → 精确匹配 / 输入感知的部分名匹配,并校验可用性
-- 否则走上面 2~5
+- 否则走上面 2~4
 """
 
 from __future__ import annotations
@@ -186,12 +185,6 @@ async def route(
         if await _is_available(n, backend_registry):
             available.append(n)
 
-    # ── 4. AI Agent 推荐(可选,仅在可用候选里推荐) ──
-    if available:
-        agent_choice = await _try_agent_recommendation(request, available)
-        if agent_choice is not None:
-            return agent_choice
-
     if not available:
         reasons = await _collect_unavailable_reasons(candidates, backend_registry)
         raise ModelUnavailableError(
@@ -199,38 +192,13 @@ async def route(
             f"所有 {len(candidates)} 个候选后端均不可用:\n{reasons}",
         )
 
-    # ── 5. 优先级 + 随机 ──
+    # ── 4. 优先级 + 随机 ──
     available.sort(key=lambda n: n.capabilities.priority, reverse=True)
     top_priority = available[0].capabilities.priority
     top_group = [n for n in available if n.capabilities.priority == top_priority]
     selected = random.choice(top_group)
     logger.info(f"[Router] 优先级选择: {selected.name} (priority={top_priority})")
     return selected
-
-
-async def _try_agent_recommendation(
-    request: GenerationRequest,
-    candidates: list[NodeDef],
-) -> NodeDef | None:
-    """尝试通过 AI Agent 推荐节点
-
-    延迟导入 gsuid_core.ai_core.gs_agent.recommend_model。
-    如果该符号不存在或其依赖未安装(典型:pydantic_ai_skills 缺失),
-    则安全降级,返回 None 让路由器继续走确定性路由逻辑。
-    """
-    try:
-        from gsuid_core.ai_core import gs_agent  # type: ignore[attr-defined]
-
-        recommend_model: Any = getattr(gs_agent, "recommend_model", None)
-        if recommend_model is None:
-            return None
-
-        result = await recommend_model(request, candidates)
-        if result is not None:
-            return result
-    except Exception as e:  # noqa: BLE001
-        logger.debug(f"[Router] AI Agent 推荐失败: {e}")
-    return None
 
 
 def get_display_name(task_type: TaskType) -> str:
