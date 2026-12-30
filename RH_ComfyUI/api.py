@@ -866,6 +866,13 @@ async def get_quota_status(user_id: str, bot_id: str, *, vip_tier=None):
     return await _status(user_id, bot_id, vip_tier=vip_tier)
 
 
+async def peek_quota_status(user_id: str, bot_id: str, *, vip_tier=None):
+    """只读点查三桶余额（不进 SQLite 写锁、不建账）。"""
+    from .core.billing.points_api import peek_quota_status as _peek
+
+    return await _peek(user_id, bot_id, vip_tier=vip_tier)
+
+
 async def list_quota_statuses(user_ids, bot_id: str, *, vip_tiers=None):
     """管理端批量只读三桶。不写库。"""
     from .core.billing.points_api import list_quota_statuses as _list
@@ -954,6 +961,7 @@ __all__ = [
     "charge_points",
     "refund_points",
     "get_quota_status",
+    "peek_quota_status",
     "list_quota_statuses",
     "force_refill_points",
     "get_all_tier_quotas",

@@ -585,6 +585,27 @@ class RHBind(Bind, table=True):
         return await cls.ensure_refreshed(user_id, bot_id, vip_tier=vip_tier)
 
     @classmethod
+    @with_read_session
+    async def peek_quota_status(
+        cls,
+        session: AsyncSession,
+        user_id: str,
+        bot_id: str,
+        *,
+        vip_tier: Optional[str] = None,
+    ) -> QuotaStatus:
+        """单用户无写锁只读余额查询：走 ix_rhbind_user_bot 点查 + 内存懒刷新计算，不建账。"""
+        rows = list(
+            (await session.execute(select(cls).where(col(cls.user_id) == user_id, col(cls.bot_id) == bot_id).limit(2)))
+            .scalars()
+            .all()
+        )
+        if len(rows) > 1:
+            raise WalletIntegrityError("WALLET_BINDING_NOT_UNIQUE")
+        row = rows[0] if rows else None
+        return cls.snapshot_quota_status(row, vip_tier=vip_tier)
+
+    @classmethod
     async def _deduct_refreshed_row_in_session(
         cls,
         session: AsyncSession,

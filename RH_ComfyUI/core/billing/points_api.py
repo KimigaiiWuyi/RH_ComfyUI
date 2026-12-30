@@ -111,6 +111,18 @@ async def get_quota_status(
     return await RHBind.get_quota_status(user_id, bot_id, vip_tier=vip_tier)
 
 
+async def peek_quota_status(
+    user_id: str,
+    bot_id: str,
+    *,
+    vip_tier: Optional[str] = None,
+) -> QuotaStatus:
+    """只读点查三桶余额与懒刷新展示值（不进写锁、不建账）。"""
+    from ...utils.database.models import RHBind
+
+    return await RHBind.peek_quota_status(user_id, bot_id, vip_tier=vip_tier)
+
+
 async def list_quota_statuses(
     user_ids: list[str] | tuple[str, ...],
     bot_id: str,
@@ -262,6 +274,7 @@ __all__ = [
     "refund_points_in_session",
     "PointsDeniedError",
     "get_quota_status",
+    "peek_quota_status",
     "list_quota_statuses",
     "charge_points",
     "refund_points",
